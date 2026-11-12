@@ -1,15 +1,15 @@
-// Configuration from the environment. Adapted from
-// /home/example/Apps/open-higgsfield-ai/server/config.mjs (same shape, GPU_* variable names).
+// Configuration from the environment.
 // Everything here is non-secret deployment config.
 
 import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 
 export const DEFAULTS = Object.freeze({
   routerPort: 11434,
   gpuBackend: 'http://127.0.0.1:11436',
   cpuBackend: 'http://127.0.0.1:11435',
   managerPort: 3017,
-  publicHost: 'gpu.example.com',
+  publicHost: 'vram.example.com',
 });
 
 function port(value, fallback) {
@@ -28,10 +28,17 @@ function loopbackUrl(value, fallback) {
   return fallback;
 }
 
+// Pre-rename installs kept state in ~/.config/hermes-gpu; keep using it so an upgrade loses nothing.
+function defaultStateDir(home) {
+  const next = join(home, '.config', 'vram-broker');
+  const legacy = join(home, '.config', 'hermes-gpu');
+  return !existsSync(next) && existsSync(legacy) ? legacy : next;
+}
+
 export function loadConfig(env = process.env) {
   const home = env.HOME || '';
   return {
-    stateDir: env.GPU_STATE_DIR || join(home, '.config', 'hermes-gpu'),
+    stateDir: env.GPU_STATE_DIR || defaultStateDir(home),
     localPort: port(env.GPU_MANAGER_PORT, DEFAULTS.managerPort),
     routerPort: port(env.GPU_ROUTER_PORT, DEFAULTS.routerPort),
     gpuBackend: loopbackUrl(env.GPU_BACKEND_URL, DEFAULTS.gpuBackend),

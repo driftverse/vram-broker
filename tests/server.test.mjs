@@ -224,7 +224,7 @@ test('leases: acquire/heartbeat/release pass their ids and options; busy and unk
   assert.equal((await lease('/api/leases/musetalk/acquire', { holder: 'a' })).status, 409);
   assert.equal((await lease('/api/leases/musetalk/release', { leaseId: 'zzz' })).status, 404);
   assert.equal((await lease('/api/leases/musetalk/heartbeat', { leaseId: 'zzz' })).status, 404);
-  assert.equal((await lease('/api/leases/other/acquire', {})).status, 400, 'job ids are validated');
+  assert.equal((await lease('/api/leases/Bad_Id/acquire', {})).status, 400, 'malformed job ids are rejected');
   for (const job of ['sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision']) assert.equal((await lease(`/api/leases/${job}/acquire`, { holder: 'a' })).status, 409, `${job} is a lease job`);
   assert.equal(seenRelease[0].leaseId, 'zzz');
   await s.stop();

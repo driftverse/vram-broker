@@ -1,12 +1,13 @@
 {
-  "name": "hermes-gpu-manager",
+  "name": "vram-broker",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "repository": "github:driftverse/hermes-gpu-manager",
-  "description": "GPU priority manager and Ollama router for Hermes Agent (zero dependencies).",
+  "repository": "github:driftverse/vram-broker",
+  "description": "Share one small GPU between jobs and local models: priority planner, cooperative leases, optional Ollama router (zero dependencies).",
   "type": "module",
   "engines": { "node": ">=22" },
+  "bin": { "vram-broker": "bin/vram-broker.mjs" },
   "scripts": {
     "test": "node --test --test-timeout=60000 tests/",
     "start": "node src/main.mjs"

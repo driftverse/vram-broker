@@ -97,14 +97,14 @@ function parseJsonBody(req, buffer) {
 }
 
 export function createAppServer({
-  manager, config, publicDir, authDeps = {}, leaseJobs = ['musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision'], logger = console, readStatic = readFile,
+  manager, config, publicDir, authDeps = {}, logger = console, readStatic = readFile,
 }) {
   let server = null;
 
   // ---- lease endpoints ---------------------------------------------------------------------------------------
 
   async function handleLease(req, res, body, jobId, action) {
-    if (!leaseJobs.includes(jobId)) return sendError(res, 400, 'Unknown job.');
+    if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(jobId)) return sendError(res, 400, 'Unknown job.');
     let clientGone = false;
     res.on('close', () => { if (!res.writableFinished) clientGone = true; });
 
@@ -119,6 +119,7 @@ export function createAppServer({
         return undefined;
       }
       if (result.ok) return send(res, 200, result);
+      if (/^unknown job/.test(result.reason || '')) return send(res, 404, result);
       return send(res, /^busy/.test(result.reason || '') ? 409 : 503, result);
     }
 

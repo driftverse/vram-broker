@@ -8,8 +8,8 @@ import { startApp } from './app.mjs';
 const config = loadConfig();
 const publicDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const logger = {
-  info: (m) => console.log(`[gpu-manager] ${m}`),
-  error: (m) => console.error(`[gpu-manager] ${m}`),
+  info: (m) => console.log(`[vram-broker] ${m}`),
+  error: (m) => console.error(`[vram-broker] ${m}`),
 };
 
 if (!configIsUsable(config)) {

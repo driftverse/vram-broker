@@ -625,26 +625,28 @@ export function createManager({
 
   async function addWorkload(def) {
     if (!def || typeof def !== 'object' || Array.isArray(def)) throw new ApiError(400, 'workload must be an object');
-    if (def.kind !== undefined && def.kind !== 'ollama') throw new ApiError(400, "only workloads of kind 'ollama' can be added");
+    if (def.kind !== undefined && def.kind !== 'ollama' && def.kind !== 'job') throw new ApiError(400, "workload kind must be 'ollama' or 'job'");
     if (def.builtin !== undefined) throw new ApiError(400, 'builtin cannot be set');
-    const candidate = { ...def, kind: 'ollama' };
+    const candidate = { ...def, kind: def.kind ?? 'ollama' };
     const verdict = validateWorkloadDef(candidate);
     if (!verdict.ok) throw new ApiError(400, verdict.errors.join('; '));
     if (state.workloads[candidate.id]) throw new ApiError(409, `a workload with id ${candidate.id} already exists`);
-    if (ordered().some((w) => w.kind === 'ollama' && norm(w.tag) === norm(candidate.tag))) throw new ApiError(409, `a workload for ${candidate.tag} already exists`);
-    if (candidate.allowPartial && !candidate.layers) throw new ApiError(400, 'layers are required for partial offload');
-    let tags;
-    try {
-      tags = await ollama.tags('cpu');
-    } catch (err) {
-      throw new ApiError(503, `cannot list Ollama models: ${err.message}`);
+    if (candidate.kind === 'ollama') {
+      if (ordered().some((w) => w.kind === 'ollama' && norm(w.tag) === norm(candidate.tag))) throw new ApiError(409, `a workload for ${candidate.tag} already exists`);
+      if (candidate.allowPartial && !candidate.layers) throw new ApiError(400, 'layers are required for partial offload');
+      let tags;
+      try {
+        tags = await ollama.tags('cpu');
+      } catch (err) {
+        throw new ApiError(503, `cannot list Ollama models: ${err.message}`);
+      }
+      if (!tags.some((t) => norm(t) === norm(candidate.tag))) throw new ApiError(400, `tag ${candidate.tag} not found in Ollama`);
     }
-    if (!tags.some((t) => norm(t) === norm(candidate.tag))) throw new ApiError(400, `tag ${candidate.tag} not found in Ollama`);
     const next = structuredClone(state);
     next.workloads[candidate.id] = candidate;
     next.order.push(candidate.id);
     await persist(next);
-    log('info', 'workload', `Added ${candidate.name} (${candidate.tag}) at priority ${next.order.length}.`, { workload: candidate.id });
+    log('info', 'workload', `Added ${candidate.name} (${candidate.tag ?? 'job'}) at priority ${next.order.length}.`, { workload: candidate.id });
     replan();
     return { ok: true, workload: candidate };
   }

@@ -256,7 +256,7 @@ test('addWorkload: tag must exist on the CPU instance; fields validated; appende
   await assert.rejects(h.manager.addWorkload({ ...def, tag: LFM3 }), /already/i);
   await assert.rejects(h.manager.addWorkload({ ...def, id: 'lfm3' }), /already/i);
   await assert.rejects(h.manager.addWorkload({ ...def, layers: undefined, allowPartial: true }), /layers/);
-  await assert.rejects(h.manager.addWorkload({ ...def, kind: 'job' }), /kind/);
+  await assert.rejects(h.manager.addWorkload({ ...def, kind: 'video' }), /kind/);
 
   await h.manager.addWorkload(def);
   await h.settle();
@@ -373,4 +373,15 @@ test('split load failed earlier: when clearly more GPU memory frees up, the mode
   await h.manager.apply({ force: true });
   await advanceUntil(h, async () => wl(await h.manager.status(), 'lfm3').actual.mode === 'gpu', { stepMs: 5000, maxSteps: 60 });
   assert.equal(wl(await h.manager.status(), 'lfm3').routed, 'gpu');
+});
+
+test('addWorkload: a custom job needs no Ollama model', async () => {
+  const h = await steady();
+  const job = { id: 'myjob', name: 'My job', kind: 'job', fullGpuMiB: 900, minUsefulGpuMiB: 900, allowPartial: false, reserveWhenIdle: false };
+  await assert.rejects(h.manager.addWorkload({ ...job, tag: 'x:1b' }), /no Ollama tag/);
+  const r = await h.manager.addWorkload(job);
+  assert.equal(r.workload.kind, 'job');
+  assert.ok((await h.store.load()).state.workloads.myjob);
+  await assert.rejects(h.manager.addWorkload(job), /already exists/);
+  await h.manager.removeWorkload('myjob');
 });
