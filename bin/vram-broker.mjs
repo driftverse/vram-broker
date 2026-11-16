@@ -29,8 +29,8 @@ const [cmd, ...args] = process.argv.slice(2);
 
 if (cmd === 'status') {
   const { json } = await call('GET', '/api/status');
-  const gpu = json.gpu || {};
-  console.log(`GPU: ${gpu.freeMiB ?? '?'} MiB free of ${gpu.totalMiB ?? '?'}`);
+  const gpu = json.vram || {};
+  console.log(gpu.ok ? `GPU: ${gpu.freeMiB} MiB free of ${gpu.totalMiB}` : `GPU: not readable (${gpu.error || 'unknown'})`);
   console.log(json.lease ? `Lease: ${json.lease.jobId} held by ${json.lease.holder}` : 'Lease: none');
   for (const w of json.workloads || []) console.log(`  ${w.id.padEnd(16)} ${String(w.fullGpuMiB).padStart(6)} MiB  ${w.kind}`);
 } else if (cmd === 'add-job') {
@@ -48,6 +48,8 @@ if (cmd === 'status') {
   const id = args[0];
   const wait = args.slice(1, sep).includes('--wait');
   const command = args.slice(sep + 1);
+  const probe = await call('GET', '/api/status');
+  if (probe.json.vram && probe.json.vram.ok === false) die(`the broker cannot read your GPU (${probe.json.vram.error || 'unknown error'}). Is nvidia-smi installed and working?`, 69);
   const holder = `cli:${command[0]}`;
   const { status, json } = await call('POST', `/api/leases/${id}/acquire`, { holder, wait });
   if (status === 404) die(`unknown job "${id}". Create it first: vram-broker add-job ${id} <MiB>`);

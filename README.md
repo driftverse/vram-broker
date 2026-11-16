@@ -29,6 +29,8 @@ Open **http://127.0.0.1:3017** for the dashboard: GPU memory, who holds the leas
 
 Want to try it without installing anything? `npm test` runs the suite against fake backends and a fake GPU, and `node scripts/demo.mjs` starts a simulated dashboard on port 3099.
 
+No systemd? Run it by hand: `GPU_ROUTER_PORT=11433 node src/main.mjs`. Without that variable the optional Ollama router binds port 11434, the default Ollama port, so set it if Ollama already runs on your machine.
+
 ## Commands
 
 | Command | What it does |
