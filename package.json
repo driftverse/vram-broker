@@ -9,7 +9,7 @@
   "engines": { "node": ">=22" },
   "bin": { "vram-broker": "bin/vram-broker.mjs" },
   "scripts": {
-    "test": "node --test --test-timeout=60000 tests/",
+    "test": "node --test --test-timeout=60000 \"tests/*.test.mjs\"",
     "start": "node src/main.mjs"
   }
 }
