@@ -39,6 +39,14 @@ No systemd? Run it by hand: `GPU_ROUTER_PORT=11433 node src/main.mjs`. Without t
 | `vram-broker add-job <id> <MiB> [name]` | Register a job and how much VRAM it needs |
 | `vram-broker run <id> [--wait] -- <cmd…>` | Take the lease, run the command, release. `--wait` queues instead of failing when the GPU is busy |
 
+The `vram-broker run` CLI acquires a GPU lease only; CPU fallback is currently available through the lease API, not the generic CLI command.
+
+CPU fallback is a separate, explicit lease opt-in (not a default). On Linux, admission reads `MemAvailable` from `/proc/meminfo` and requires `cpuMiB + cpuReserveMiB` to fit. A workload must declare `cpuCapable: true` and a positive `cpuMiB`. With `allowCpuFallback: true`, the broker prefers a GPU lease when it can grant one; when another job holds the GPU and this workload is not that same job, or GPU admission fails, it may grant a CPU lease instead. A waiting request may wait through its GPU acquisition timeout before CPU fallback. One CPU fallback lease is allowed at a time, independent of a different workload's GPU lease; it blocks another GPU or CPU lease for that same workload. The response includes `placement: "cpu"` for fallback. The broker does not launch or validate your CPU implementation, and the RAM estimate is supplied by you; no CPU inference or performance behavior is claimed or tested on hardware. An administrator can tune the persisted reserve with `PUT /api/settings` and `{"cpuReserveMiB": 2048}` (integer MiB, default 1024). Missing memory data or a failed fit is refused.
+
+For example, a custom job can be registered via the API with `{"id":"cpu-demo","name":"CPU demo","kind":"job","fullGpuMiB":2048,"minUsefulGpuMiB":2048,"allowPartial":false,"cpuCapable":true,"cpuMiB":1024}`. Request `POST /api/leases/cpu-demo/acquire` with `{"holder":"my-script","allowCpuFallback":true}`. If the GPU can grant the lease, the response reports `placement: "gpu"`; to receive a CPU placement, another job must be holding the GPU or GPU admission must fail. This example is synthetic and is not a workload recommendation.
+
+GPU planner demand (`fullGpuMiB`) is distinct from `vram.accountingGpuMiB`: the latter counts owned, fully resident Ollama base models, using the larger of reported VRAM and configured full-process estimate. Partial models and other processes are not added as fully resident model accounting; external usage still caps planner budget.
+
 Measure real VRAM with `nvidia-smi` while your job runs and add a margin. The broker plans with the number you give it and can't see inside your process.
 
 ## From your own code
@@ -46,11 +54,12 @@ Measure real VRAM with `nvidia-smi` while your job runs and add a margin. The br
 The CLI is a thin wrapper over a plain HTTP API on loopback, so any language works:
 
 ```
-POST /api/leases/<job>/acquire    {"holder": "my-script", "wait": true}  -> {"leaseId": "..."}
-POST /api/leases/<job>/heartbeat  {"leaseId": "..."}                     (every ~30 s)
+POST /api/leases/<job>/acquire    {"holder": "my-script", "wait": true}                    -> placement "gpu" when granted
+POST /api/leases/<job>/acquire    {"allowCpuFallback": true}                         -> placement "gpu" if available; otherwise "cpu" when admitted
+POST /api/leases/<job>/heartbeat  {"leaseId": "..."}                                  (every ~30 s)
 POST /api/leases/<job>/release    {"leaseId": "..."}
-GET  /api/status
-POST /api/workloads               {"id","name","kind":"job","fullGpuMiB","minUsefulGpuMiB","allowPartial":false}
+GET  /api/status                  ... vram.accountingGpuMiB, vram.memAvailableMiB
+POST /api/workloads               {"id","name","kind":"job","fullGpuMiB","minUsefulGpuMiB","allowPartial":false,"cpuCapable":true,"cpuMiB":1024}
 ```
 
 Mutating calls must send an `Origin` header matching the service address.

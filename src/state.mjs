@@ -10,8 +10,8 @@ import { join } from 'node:path';
 
 export const STATE_VERSION = 1;
 
-const WORKLOAD_FIELDS = new Set(['id', 'name', 'kind', 'builtin', 'tag', 'layers', 'fullGpuMiB', 'minUsefulGpuMiB', 'allowPartial', 'reserveWhenIdle']);
-const SETTING_FIELDS = new Set(['reservedMiB', 'gpuTotalMiB', 'drainTimeoutSec', 'minDwellSec', 'leaseTtlSec', 'leaseAcquireTimeoutSec']);
+const WORKLOAD_FIELDS = new Set(['id', 'name', 'kind', 'builtin', 'tag', 'layers', 'fullGpuMiB', 'accountingGpuMiB', 'minUsefulGpuMiB', 'allowPartial', 'reserveWhenIdle', 'cpuCapable', 'cpuMiB']);
+const SETTING_FIELDS = new Set(['reservedMiB', 'gpuTotalMiB', 'drainTimeoutSec', 'minDwellSec', 'leaseTtlSec', 'leaseAcquireTimeoutSec', 'cpuReserveMiB']);
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/]*(:[A-Za-z0-9._-]+)?$/;
 
@@ -21,12 +21,14 @@ export function defaultState() {
     order: ['musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision', 'lfm3'],
     settings: {
       reservedMiB: 1500,
+      cpuReserveMiB: 1024,
       gpuTotalMiB: null,
       drainTimeoutSec: 180,
       minDwellSec: 30,
       leaseTtlSec: 1200,
       leaseAcquireTimeoutSec: 300,
     },
+    cpuLease: null,
     workloads: {
       musetalk: {
         id: 'musetalk', name: 'MuseTalk lip-sync', kind: 'job', builtin: true,
@@ -98,10 +100,14 @@ export function validateWorkloadDef(def) {
   if (typeof def.name !== 'string' || !def.name.trim() || def.name.length > 80) errors.push('name must be 1-80 characters');
   if (def.kind !== 'ollama' && def.kind !== 'job') errors.push("kind must be 'ollama' or 'job'");
   if (!isInt(def.fullGpuMiB, 1, 65536)) errors.push('fullGpuMiB must be an integer 1-65536');
+  if (def.accountingGpuMiB !== undefined && !isInt(def.accountingGpuMiB, 1, 262144)) errors.push('accountingGpuMiB must be an integer 1-262144');
   if (!isInt(def.minUsefulGpuMiB, 0, 65536) || (isInt(def.fullGpuMiB, 1, 65536) && def.minUsefulGpuMiB > def.fullGpuMiB)) {
     errors.push('minUsefulGpuMiB must be an integer 0..fullGpuMiB');
   }
   if (typeof def.allowPartial !== 'boolean') errors.push('allowPartial must be a boolean');
+  if (def.cpuCapable !== undefined && typeof def.cpuCapable !== 'boolean') errors.push('cpuCapable must be a boolean');
+  if (def.cpuMiB !== undefined && !isInt(def.cpuMiB, 1, 262144)) errors.push('cpuMiB must be an integer 1-262144');
+  if (def.cpuCapable === true && def.cpuMiB === undefined) errors.push('cpuMiB is required when cpuCapable is true');
   if (def.builtin !== undefined && typeof def.builtin !== 'boolean') errors.push('builtin must be a boolean');
   if (def.kind === 'ollama') {
     if (typeof def.tag !== 'string' || def.tag.length > 128 || !TAG_PATTERN.test(def.tag) || def.tag.includes('..')) {
@@ -121,6 +127,7 @@ export function validateSettings(settings) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return { ok: false, errors: ['settings must be an object'] };
   for (const key of Object.keys(settings)) if (!SETTING_FIELDS.has(key)) errors.push(`unknown setting: ${key}`);
   if (!isInt(settings.reservedMiB, 0, 65536)) errors.push('reservedMiB must be an integer 0-65536');
+  if (!isInt(settings.cpuReserveMiB, 0, 262144)) errors.push('cpuReserveMiB must be an integer 0-262144');
   if (settings.gpuTotalMiB !== null && !isInt(settings.gpuTotalMiB, 1, 262144)) errors.push('gpuTotalMiB must be null or an integer 1-262144');
   if (!isInt(settings.drainTimeoutSec, 1, 86400)) errors.push('drainTimeoutSec must be an integer 1-86400');
   if (!isInt(settings.minDwellSec, 0, 3600)) errors.push('minDwellSec must be an integer 0-3600');
@@ -133,6 +140,7 @@ export function validateState(state) {
   const errors = [];
   if (!state || typeof state !== 'object' || Array.isArray(state)) return { ok: false, errors: ['state must be an object'] };
   if (state.version !== STATE_VERSION) errors.push(`version must be ${STATE_VERSION}`);
+  if (!Object.hasOwn(state, 'cpuLease')) errors.push('cpuLease must be present');
   errors.push(...validateSettings(state.settings).errors);
   const workloads = state.workloads;
   if (!workloads || typeof workloads !== 'object' || Array.isArray(workloads)) {
@@ -142,6 +150,17 @@ export function validateState(state) {
       const r = validateWorkloadDef(def);
       for (const e of r.errors) errors.push(`workloads.${key}: ${e}`);
       if (def && def.id !== key) errors.push(`workloads.${key}: id must equal its key`);
+    }
+  }
+  if (state.cpuLease !== null) {
+    const l = state.cpuLease;
+    if (!l || typeof l !== 'object' || Array.isArray(l)) errors.push('cpuLease must be null or an object');
+    else {
+      if (typeof l.leaseId !== 'string' || !l.leaseId) errors.push('cpuLease.leaseId must be a non-empty string');
+      if (typeof l.jobId !== 'string' || workloads?.[l.jobId]?.kind !== 'job' || workloads?.[l.jobId]?.cpuCapable !== true) errors.push('cpuLease.jobId must reference a CPU-capable job');
+      if (typeof l.holder !== 'string' || !l.holder.trim() || l.holder.length > 80) errors.push('cpuLease.holder must be 1-80 characters');
+      if (l.placement !== 'cpu') errors.push('cpuLease.placement must be cpu');
+      for (const key of ['requestedAt', 'activeAt', 'lastHeartbeat']) if (!Number.isSafeInteger(l[key]) || l[key] < 0) errors.push(`cpuLease.${key} must be a non-negative integer`);
     }
   }
   const ids = workloads && typeof workloads === 'object' ? Object.keys(workloads) : [];
@@ -175,6 +194,9 @@ export function createStateStore({ dir }) {
     let reason;
     try {
       const parsed = JSON.parse(text);
+      // Add safe defaults for settings introduced after the original schema.
+      if (parsed?.settings && parsed.settings.cpuReserveMiB === undefined) parsed.settings.cpuReserveMiB = defaultState().settings.cpuReserveMiB;
+      if (parsed && parsed.cpuLease === undefined) parsed.cpuLease = null;
       const verdict = validateState(parsed);
       if (verdict.ok) {
         const migrated = addMissingBuiltins(parsed);

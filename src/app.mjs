@@ -13,15 +13,16 @@ import { createGpuProbe } from './probe.mjs';
 import { createSafeRunner } from './system.mjs';
 import { createStateStore } from './state.mjs';
 import { createAppServer } from './server.mjs';
+import { readFile } from 'node:fs/promises';
 
 export const OLLAMA_UNITS = Object.freeze(['hermes-ollama-gpu.service', 'hermes-ollama-cpu.service']);
 
-export async function startApp({ config, runner, publicDir, authDeps, logger = console }) {
+export async function startApp({ config, runner, readMeminfo = () => readFile('/proc/meminfo', 'utf8'), publicDir, authDeps, logger = console }) {
   const cfg = { ...config };
   const store = createStateStore({ dir: cfg.stateDir });
   const router = createRouter({ backends: { gpu: cfg.gpuBackend, cpu: cfg.cpuBackend } });
   const ollama = createOllamaAdapter({ urls: { gpu: cfg.gpuBackend, cpu: cfg.cpuBackend } });
-  const probe = createGpuProbe({ run: runner ?? createSafeRunner({ allowedUnits: [...OLLAMA_UNITS] }) });
+  const probe = createGpuProbe({ run: runner ?? createSafeRunner({ allowedUnits: [...OLLAMA_UNITS] }), readMeminfo });
   const manager = createManager({ store, router, ollama, probe, reconcileMs: cfg.reconcileMs });
 
   const routerPort = await router.listen(cfg.routerPort);

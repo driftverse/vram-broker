@@ -109,8 +109,10 @@ export function createAppServer({
     res.on('close', () => { if (!res.writableFinished) clientGone = true; });
 
     if (action === 'acquire') {
+      if (body.allowCpuFallback !== undefined && typeof body.allowCpuFallback !== 'boolean') return sendError(res, 400, 'allowCpuFallback must be a boolean.');
       const opts = { jobId };
       if (typeof body.holder === 'string' && body.holder.trim()) opts.holder = body.holder.trim().slice(0, 80);
+      if (typeof body.allowCpuFallback === 'boolean') opts.allowCpuFallback = body.allowCpuFallback;
       if (body.wait !== undefined) opts.wait = body.wait === true;
       if (Number.isInteger(body.timeoutSec) && body.timeoutSec >= 1 && body.timeoutSec <= 3600) opts.timeoutSec = body.timeoutSec;
       const result = await manager.acquireLease(opts);

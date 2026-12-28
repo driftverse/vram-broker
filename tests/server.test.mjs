@@ -230,6 +230,27 @@ test('leases: acquire/heartbeat/release pass their ids and options; busy and unk
   await s.stop();
 });
 
+test('lease acquire forwards opt-in CPU fallback and reports placement', async () => {
+  const calls = [];
+  const m = stubManager({ acquireLease: async (opts) => { calls.push(opts); return { ok: true, leaseId: 'id', placement: 'cpu' }; } });
+  const s = await boot({ manager: m });
+  const result = await request(s.port, { method: 'POST', path: '/api/leases/musetalk/acquire', headers: { host: s.local.host, 'content-type': 'application/json' }, body: JSON.stringify({ holder: 'cpu-job', allowCpuFallback: true }) });
+  assert.equal(result.status, 200);
+  assert.equal(result.json.placement, 'cpu');
+  assert.equal(calls[0].allowCpuFallback, true);
+  await s.stop();
+});
+
+test('lease acquire rejects a non-boolean CPU fallback flag', async () => {
+  let called = false;
+  const m = stubManager({ acquireLease: async () => { called = true; return { ok: true, leaseId: 'id' }; } });
+  const s = await boot({ manager: m });
+  const result = await request(s.port, { method: 'POST', path: '/api/leases/musetalk/acquire', headers: { host: s.local.host, 'content-type': 'application/json' }, body: JSON.stringify({ allowCpuFallback: 'true' }) });
+  assert.equal(result.status, 400);
+  assert.equal(called, false);
+  await s.stop();
+});
+
 test('leases: a client that disconnects while waiting does not leak the lease', async () => {
   let resolveAcquire;
   const m = stubManager({ acquireLease: () => new Promise((resolve) => { resolveAcquire = resolve; }) });

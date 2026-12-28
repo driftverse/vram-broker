@@ -26,7 +26,7 @@ const SPLIT_RETRY_GAIN_MIB = 300;
 const FALLBACK_GPU_TOTAL_MIB = 4096;
 const BACKOFF_BASE_MS = 10_000;
 const BACKOFF_MAX_MS = 300_000;
-const EDITABLE_FIELDS = new Set(['name', 'layers', 'fullGpuMiB', 'minUsefulGpuMiB', 'allowPartial', 'reserveWhenIdle']);
+const EDITABLE_FIELDS = new Set(['name', 'layers', 'fullGpuMiB', 'accountingGpuMiB', 'minUsefulGpuMiB', 'allowPartial', 'reserveWhenIdle', 'cpuCapable', 'cpuMiB']);
 const SUPERSEDED = Symbol('superseded');
 
 export class ApiError extends Error {
@@ -37,6 +37,25 @@ export class ApiError extends Error {
 }
 
 const norm = (name) => (name.includes(':') ? name : `${name}:latest`);
+
+export function accountingGpuMiB(workloads, gpuEntries) {
+  let total = 0;
+  const counted = new Set();
+  for (const model of gpuEntries || []) {
+    if (!(model.sizeVramMiB > 0) || !(model.vramFraction >= FULL_GPU_FRACTION) || /-g\d+(:latest)?$/.test(norm(model.name))) continue;
+    const workload = (workloads || []).find((w) => {
+      if (w.kind !== 'ollama') return false;
+      const base = norm(w.tag);
+      const name = norm(model.name);
+      return name === base;
+    });
+    if (!workload || counted.has(workload.id)) continue;
+    counted.add(workload.id);
+    total += Math.max(model.sizeVramMiB, workload.accountingGpuMiB ?? workload.fullGpuMiB);
+  }
+  return total;
+}
+
 const settleCall = (p) => p.then((value) => ({ ok: true, value }), (error) => ({ ok: false, error: String(error?.message || error) }));
 
 export function createRealClock() {
@@ -58,6 +77,8 @@ export function createManager({
   let obsPromise = null;
   let plan = null;
   let lease = null;
+  let cpuLease = null;
+  let cpuLeasePendingJobId = null;
   let cachedExternalMiB = 0;
   let reconcileTimer = null;
   let stopped = false;
@@ -96,6 +117,13 @@ export function createManager({
   async function persist(next) {
     await store.save(next);
     state = next;
+  }
+
+  async function persistCpuLease(nextLease) {
+    const next = structuredClone(state);
+    next.cpuLease = nextLease ? structuredClone(nextLease) : null;
+    await persist(next);
+    cpuLease = next.cpuLease;
   }
 
   // ---- observation ---------------------------------------------------------------------------
@@ -137,13 +165,10 @@ export function createManager({
     return refresh();
   }
 
-  // Memory held by managed processes, from the compute-apps list (names containing "ollama"); falls back
-  // to the sum of size_vram from /api/ps when the process list is unavailable.
+  // Fully resident owned Ollama models are accounted at max(reported VRAM, configured process estimate);
+  // partial and unowned usage remains in the external-memory cap rather than being subtracted here.
   function managedGpuMiB() {
-    const apps = obs?.probe?.ok ? obs.probe.apps : [];
-    const ollamaApps = apps.filter((a) => /ollama/i.test(a.name));
-    if (ollamaApps.length) return ollamaApps.reduce((s, a) => s + a.usedMiB, 0);
-    return (obs?.ps?.gpu || []).filter((m) => ordered().some((w) => w.kind === 'ollama' && ownsName(w, m.name))).reduce((s, m) => s + m.sizeVramMiB, 0);
+    return accountingGpuMiB(ordered(), obs?.ps?.gpu || []);
   }
 
   // Non-managed VRAM. While a job lease is held the job's own usage cannot be told apart from the desktop's,
@@ -484,15 +509,45 @@ export function createManager({
     return w && w.kind === 'job' ? w : null;
   };
 
-  async function acquireLease({ holder = 'unknown', jobId = 'musetalk', wait = false, timeoutSec } = {}) {
+  async function admitCpuLease(job, holder) {
+    if (cpuLease || cpuLeasePendingJobId !== null) return { ok: false, reason: `busy: CPU fallback lease held by ${cpuLease?.holder || 'another request'}` };
+    if (lease?.jobId === job.id) return { ok: false, reason: `busy: the same workload already has a GPU lease`, holder: lease.holder, since: lease.requestedAt };
+    cpuLeasePendingJobId = job.id;
+    try {
+      await refresh();
+      const available = obs?.probe?.memAvailableMiB;
+      const required = job.cpuMiB + state.settings.cpuReserveMiB;
+      if (!Number.isFinite(available)) return { ok: false, reason: 'CPU memory is unavailable; refusing fallback' };
+      if (available < required) return { ok: false, reason: `insufficient CPU memory: need ${required} MiB including reserve, ${available} MiB available` };
+      const now = clock.now();
+      const mine = { leaseId: randomUUID(), jobId: job.id, holder, placement: 'cpu', requestedAt: now, activeAt: now, lastHeartbeat: now };
+      await persistCpuLease(mine);
+      log('info', 'lease', `${job.name} acquired a CPU fallback lease (${holder}; ${job.cpuMiB} MiB estimate).`, { workload: job.id });
+      return { ok: true, leaseId: mine.leaseId, placement: 'cpu', cpuMiB: job.cpuMiB };
+    } finally {
+      cpuLeasePendingJobId = null;
+    }
+  }
+
+  async function acquireLease({ holder = 'unknown', jobId = 'musetalk', wait = false, timeoutSec, allowCpuFallback = false } = {}) {
     const job = jobWorkload(jobId);
     if (!job) return { ok: false, reason: `unknown job: ${jobId}` };
+    if (cpuLease?.jobId === jobId || cpuLeasePendingJobId === jobId) return { ok: false, reason: `busy: CPU fallback lease held by ${cpuLease?.holder || 'another request'}`, holder: cpuLease?.holder };
+    if (allowCpuFallback && (job.cpuCapable !== true || !Number.isInteger(job.cpuMiB))) {
+      return { ok: false, reason: 'CPU fallback is not supported for this workload' };
+    }
     const timeoutMs = (timeoutSec ?? state.settings.leaseAcquireTimeoutSec) * 1000;
     const deadline = clock.now() + timeoutMs;
 
     while (lease) {
-      if (!wait) return { ok: false, reason: `busy: lease held by ${lease.holder}`, holder: lease.holder, since: lease.requestedAt };
-      if (clock.now() >= deadline) return { ok: false, reason: `timed out waiting for the lease held by ${lease.holder}` };
+      if (!wait) {
+        if (allowCpuFallback && lease.jobId !== jobId) return admitCpuLease(job, holder);
+        return { ok: false, reason: `busy: lease held by ${lease.holder}`, holder: lease.holder, since: lease.requestedAt };
+      }
+      if (clock.now() >= deadline) {
+        if (allowCpuFallback && lease.jobId !== jobId) return admitCpuLease(job, holder);
+        return { ok: false, reason: `timed out waiting for the lease held by ${lease.holder}` };
+      }
       await clock.sleep(pollMs);
     }
 
@@ -513,57 +568,83 @@ export function createManager({
     for (;;) {
       if (lease !== mine) return { ok: false, reason: 'lease was released while waiting' };
       await refresh();
-      const p = placementFor(jobId);
-      if (p.mode !== 'gpu') return rollback(`cannot fit: ${p.reason}`);
       const snap = obs.probe;
+      if (allowCpuFallback && !wait && (!snap.ok || snap.freeMiB < job.fullGpuMiB)) {
+        const have = snap.ok ? `${snap.freeMiB} MiB free` : `GPU probe unavailable: ${snap.error}`;
+        rollback(`GPU unavailable for immediate lease (${have})`);
+        return admitCpuLease(job, holder);
+      }
+      const p = placementFor(jobId);
+      if (p.mode !== 'gpu') {
+        const failed = rollback(`cannot fit: ${p.reason}`);
+        return allowCpuFallback ? admitCpuLease(job, holder) : failed;
+      }
       if (snap.ok && snap.freeMiB >= job.fullGpuMiB) {
         mine.state = 'active';
         mine.activeAt = clock.now();
         mine.lastHeartbeat = clock.now();
         log('info', 'lease', `${job.name} has the GPU (${snap.freeMiB} MiB free).`, { workload: jobId });
-        return { ok: true, leaseId: mine.id };
+        return { ok: true, leaseId: mine.id, placement: 'gpu' };
       }
       if (clock.now() >= deadline) {
         const blockers = [...rt.values()].filter((r) => r.pending).map((r) => r.pending.blockedReason);
         const have = snap.ok ? `${snap.freeMiB} MiB free` : `GPU probe unavailable: ${snap.error}`;
-        return rollback(`timed out after ${Math.round(timeoutMs / 1000)} s waiting for ${job.fullGpuMiB} MiB of GPU memory (${have}${blockers.length ? `; ${blockers.join('; ')}` : ''})`);
+        const reason = `timed out after ${Math.round(timeoutMs / 1000)} s waiting for ${job.fullGpuMiB} MiB of GPU memory (${have}${blockers.length ? `; ${blockers.join('; ')}` : ''})`;
+        const failed = rollback(reason);
+        return allowCpuFallback ? admitCpuLease(job, holder) : failed;
       }
       await clock.sleep(pollMs);
     }
   }
 
   async function releaseLease({ leaseId } = {}) {
+    if (cpuLease && cpuLease.leaseId === leaseId) {
+      const job = jobWorkload(cpuLease.jobId);
+      await persistCpuLease(null);
+      log('info', 'lease', `${job?.name || 'Job'} released the CPU fallback lease.`, { workload: cpuLease?.jobId || job?.id });
+      return { ok: true };
+    }
     if (!lease || lease.id !== leaseId) return { ok: false, reason: 'unknown or expired lease', code: 'unknown_lease' };
     const job = jobWorkload(lease.jobId);
     log('info', 'lease', `${job?.name || 'Job'} released the GPU; restoring the other placements.`, { workload: lease.jobId });
     lease = null;
-    // The reading taken while the job ran still counts its memory as "external"; re-plan from a fresh one.
     await refresh();
     replan({ force: true });
     return { ok: true };
   }
 
   async function heartbeatLease({ leaseId } = {}) {
+    if (cpuLease?.leaseId === leaseId) {
+      const next = { ...cpuLease, lastHeartbeat: clock.now() };
+      await persistCpuLease(next);
+      return { ok: true, expiresInSec: state.settings.leaseTtlSec };
+    }
     if (!lease || lease.id !== leaseId) return { ok: false, reason: 'unknown or expired lease', code: 'unknown_lease' };
     lease.lastHeartbeat = clock.now();
     return { ok: true, expiresInSec: state.settings.leaseTtlSec };
   }
 
-  function expireLease() {
-    if (!lease) return;
+  async function expireLease() {
     const ttlMs = state.settings.leaseTtlSec * 1000;
-    if (clock.now() - lease.lastHeartbeat <= ttlMs) return;
-    const job = jobWorkload(lease.jobId);
-    log('warn', 'lease', `${job?.name || 'Job'} lease from ${lease.holder} expired after ${state.settings.leaseTtlSec} s without a heartbeat; giving the GPU back.`, { workload: lease.jobId });
-    lease = null;
-    replan({ force: true });
+    if (lease && clock.now() - lease.lastHeartbeat > ttlMs) {
+      const job = jobWorkload(lease.jobId);
+      log('warn', 'lease', `${job?.name || 'Job'} lease from ${lease.holder} expired after ${state.settings.leaseTtlSec} s without a heartbeat; giving the GPU back.`, { workload: lease.jobId });
+      lease = null;
+      replan({ force: true });
+    }
+    if (cpuLease && clock.now() - cpuLease.lastHeartbeat > ttlMs) {
+      const expired = cpuLease;
+      await persistCpuLease(null);
+      const job = jobWorkload(expired.jobId);
+      log('warn', 'lease', `${job?.name || 'Job'} CPU fallback lease from ${expired.holder} expired after ${state.settings.leaseTtlSec} s without a heartbeat.`, { workload: expired.jobId });
+    }
   }
 
   // ---- reconcile loop ------------------------------------------------------------------------
 
   async function reconcile() {
     await refresh();
-    expireLease();
+    await expireLease();
     replan();
     for (const entry of retiring.values()) if (!entry.running) retire(entry.w);
     for (const w of ordered()) {
@@ -699,7 +780,7 @@ export function createManager({
 
   async function apply({ force = true } = {}) {
     await refresh();
-    expireLease();
+    await expireLease();
     replan({ force });
     return { ok: true };
   }
@@ -710,6 +791,7 @@ export function createManager({
     // A monitoring view must not show a backend as up for seconds after it died: always take a fresh
     // reading (concurrent callers share one in-flight refresh, so polling clients cost one probe).
     await refresh();
+    await expireLease();
     if (!plan) computePlan();
     const routerState = router.getState();
     const probeSnap = obs?.probe;
@@ -718,8 +800,11 @@ export function createManager({
       const r = R(w.id);
       let actual;
       if (w.kind === 'job') {
-        const holding = lease && lease.jobId === w.id && lease.state === 'active';
-        actual = holding ? { mode: 'gpu', gpuMiB: w.fullGpuMiB, gpuLayers: null } : { mode: 'idle', gpuMiB: 0, gpuLayers: 0 };
+        const gpuHolding = lease && lease.jobId === w.id && lease.state === 'active';
+        const cpuHolding = cpuLease && cpuLease.jobId === w.id;
+        actual = cpuHolding
+          ? { mode: 'cpu', gpuMiB: 0, gpuLayers: 0, cpuMiB: w.cpuMiB }
+          : gpuHolding ? { mode: 'gpu', gpuMiB: w.fullGpuMiB, gpuLayers: 0 } : { mode: 'idle', gpuMiB: 0, gpuLayers: 0 };
       } else {
         actual = classify(w);
       }
@@ -749,6 +834,9 @@ export function createManager({
         freeMiB: probeSnap?.ok ? probeSnap.freeMiB : null,
         externalMiB: plan.externalMiB,
         managedMiB: managedGpuMiB(),
+        accountingGpuMiB: managedGpuMiB(),
+        memAvailableMiB: Number.isFinite(probeSnap?.memAvailableMiB) ? probeSnap.memAvailableMiB : null,
+        cpuReserveMiB: state.settings.cpuReserveMiB,
         reservedMiB: state.settings.reservedMiB,
         budgetMiB: plan.budgetMiB,
         plannedFreeMiB: plan.freeMiB,
@@ -756,7 +844,8 @@ export function createManager({
       workloads,
       pending: workloads.filter((w) => w.pending).map((w) => ({ id: w.id, name: w.name, ...w.pending })),
       router: { inflight: routerState.inflight, byModel: routerState.byModel, totals: routerState.totals, failovers: routerState.failovers },
-      lease: lease ? { id: lease.id, jobId: lease.jobId, holder: lease.holder, state: lease.state, requestedAt: lease.requestedAt, lastHeartbeat: lease.lastHeartbeat } : null,
+      lease: lease ? { id: lease.id, jobId: lease.jobId, holder: lease.holder, placement: 'gpu', state: lease.state, requestedAt: lease.requestedAt, lastHeartbeat: lease.lastHeartbeat } : null,
+      cpuLease: cpuLease ? { ...cpuLease } : null,
       backends: {
         gpu: { up: obs?.ps.gpu != null, error: obs?.errors.gpu || null },
         cpu: { up: obs?.ps.cpu != null, error: obs?.errors.cpu || null },
@@ -771,12 +860,14 @@ export function createManager({
     stopped = false;
     const loaded = await store.load();
     state = loaded.state;
+    cpuLease = state.cpuLease ? structuredClone(state.cpuLease) : null;
     if (loaded.migrated) {
       await store.save(state);
       log('info', 'state', 'Added the new built-in workloads to the saved state.');
     }
     if (loaded.recovered) log('warn', 'state', `The saved state could not be read (${loaded.reason}); using defaults. A copy was kept as state.json.bad.`);
     await refresh();
+    await expireLease();
     replan({ force: true });
     scheduleReconcile();
   }
