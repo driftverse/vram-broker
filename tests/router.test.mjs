@@ -29,6 +29,17 @@ test('unknown plan defaults to the CPU backend (never blocks)', async () => {
   assert.equal(g.seen.length, 0);
 });
 
+test('GPU admission gate blocks primary and CPU failover without aborting CPU requests', async () => {
+  const { port, g, router } = await setup({ cpu: (req, res) => { res.writeHead(503); res.end(); } });
+  router.setPlan('m', { route: 'gpu' });
+  router.setGpuAdmission(false);
+  const r = await postJson(port, '/api/chat', { model: 'm' });
+  assert.equal(r.status, 502);
+  assert.equal(g.seen.length, 0);
+  router.setGpuAdmission(true);
+  assert.equal((await postJson(port, '/api/chat', { model: 'm' })).json.backend, 'gpu');
+});
+
 test('plan gpu routes to the GPU backend with the model name unchanged', async () => {
   const { port, g, router } = await setup();
   router.setPlan('lfm3:1.7b-100000', { route: 'gpu' });
@@ -156,13 +167,13 @@ test('failover: a 5xx before any byte is retried on the other backend', async ()
   assert.match(router.getState().failovers[0].reason, /503/);
 });
 
-test('failover: CPU failure is retried once on the GPU', async () => {
+test('CPU failure does not fail over to GPU for an unplanned model', async () => {
   const cpuUrl = await deadUrl();
   const { port, g, router } = await setup({ cpuUrl, cpu: null });
   const r = await postJson(port, '/api/chat', { model: 'unplanned' });
-  assert.equal(r.json.backend, 'gpu');
-  assert.equal(g.seen.length, 1);
-  assert.equal(router.getState().failovers[0].from, 'cpu');
+  assert.equal(r.status, 502);
+  assert.equal(g.seen.length, 0);
+  assert.equal(router.getState().failovers.length, 0);
 });
 
 test('4xx responses are NOT failed over', async () => {

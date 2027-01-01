@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createStateStore, defaultState, validateState, validateWorkloadDef } from '../src/state.mjs';
 
 async function tmp() {
-  const dir = await mkdtemp(join(tmpdir(), 'hermes-state-'));
+  const dir = await mkdtemp(join(tmpdir(), 'vram-broker-state-'));
   return { dir, done: () => rm(dir, { recursive: true, force: true }) };
 }
 
@@ -27,12 +27,29 @@ test('defaults: musetalk, sd15 and ltxvideo jobs ahead of lfm3, sane settings', 
   assert.equal(s.workloads.musetalk.fullGpuMiB, 2570);
   assert.equal(s.workloads.musetalk.reserveWhenIdle, false);
   assert.equal(s.workloads.lfm3.tag, 'lfm3:1.7b-100000');
+  assert.equal(s.workloads.lfm3.fullGpuMiB, 1200); // planner demand
+  assert.equal(s.workloads.lfm3.accountingGpuMiB, 2450); // measured full-process footprint, including runner buffers
   assert.equal(s.workloads.lfm3.layers, 24);
   assert.equal(s.settings.drainTimeoutSec, 180);
   assert.equal(s.settings.gpuTotalMiB, null);
   assert.equal(s.settings.minDwellSec, 30);
   assert.equal(s.settings.leaseTtlSec, 1200);
   assert.equal(validateState(s).ok, true);
+});
+
+test('legacy LFM3 state migrates its old full-process estimate into accounting without keeping it as planner demand', async () => {
+  const t = await tmp();
+  try {
+    const old = defaultState();
+    old.workloads.lfm3.fullGpuMiB = 2450;
+    delete old.workloads.lfm3.accountingGpuMiB;
+    await writeFile(join(t.dir, 'state.json'), JSON.stringify(old), { mode: 0o600 });
+    const result = await createStateStore({ dir: t.dir }).load();
+    assert.equal(result.recovered, false);
+    assert.equal(result.migrated, true);
+    assert.equal(result.state.workloads.lfm3.fullGpuMiB, 1200);
+    assert.equal(result.state.workloads.lfm3.accountingGpuMiB, 2450);
+  } finally { await t.done(); }
 });
 
 test('missing file -> defaults, no .bad file', async () => {
@@ -189,7 +206,7 @@ test('an older state file gains the new built-in jobs, keeps every customisation
     const old = defaultState();
     for (const id of ['sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision']) delete old.workloads[id];
     old.order = ['lfm3', 'musetalk']; // the owner moved LFM3 to the top
-    old.workloads.lfm3.fullGpuMiB = 2450;
+    old.workloads.lfm3.fullGpuMiB = 2600;
     old.settings.reservedMiB = 1024;
     await writeFile(join(t.dir, 'state.json'), JSON.stringify(old));
     const r = await createStateStore({ dir: t.dir }).load();
@@ -198,9 +215,45 @@ test('an older state file gains the new built-in jobs, keeps every customisation
     assert.equal(validateState(r.state).ok, true);
     assert.deepEqual(r.state.order.slice(0, 2), ['lfm3', 'musetalk'], 'the owner order is kept');
     assert.deepEqual(r.state.order.slice(2).sort(), ['flux2', 'immichvision', 'ltx098', 'ltxvideo', 'sd15', 'sdxl']);
-    assert.equal(r.state.workloads.lfm3.fullGpuMiB, 2450);
+    assert.equal(r.state.workloads.lfm3.fullGpuMiB, 2600);
     assert.equal(r.state.settings.reservedMiB, 1024);
     assert.equal(r.state.workloads.sd15.kind, 'job');
+  } finally { await t.done(); }
+});
+
+test('legacy state missing CPU fields migrates defaults without losing saved placement settings', async () => {
+  const t = await tmp();
+  try {
+    const old = defaultState();
+    delete old.settings.cpuReserveMiB;
+    delete old.settings.cpuTickMs;
+    for (const workload of Object.values(old.workloads)) {
+      delete workload.cpuCapable;
+      delete workload.cpuMiB;
+    }
+    old.order = ['lfm3', 'musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision'];
+    old.settings.reservedMiB = 777;
+    old.workloads.sd15.fullGpuMiB = 1777;
+    old.workloads.sd15.minUsefulGpuMiB = 1777;
+    old.workloads.immichvision.fullGpuMiB = 2999;
+    await writeFile(join(t.dir, 'state.json'), JSON.stringify(old));
+
+    const r = await createStateStore({ dir: t.dir }).load();
+    assert.equal(r.recovered, false, `a pre-CPU state file must not be replaced with defaults: ${r.reason || 'no reason recorded'}`);
+    assert.equal(r.migrated, true);
+    assert.equal(validateState(r.state).ok, true);
+    assert.equal(r.state.settings.reservedMiB, 777);
+    assert.equal(r.state.settings.cpuReserveMiB, 1024);
+    assert.equal(r.state.settings.cpuTickMs, 500);
+    assert.deepEqual(r.state.order, old.order);
+    assert.equal(r.state.workloads.sd15.fullGpuMiB, 1777);
+    assert.equal(r.state.workloads.sd15.cpuCapable, true);
+    assert.equal(r.state.workloads.sd15.cpuMiB, 4096);
+    assert.equal(r.state.workloads.immichvision.fullGpuMiB, 2999);
+    assert.equal(r.state.workloads.immichvision.cpuCapable, false);
+    assert.equal(r.state.workloads.immichvision.cpuMiB, 0);
+    assert.equal(r.state.workloads.lfm3.cpuCapable, true);
+    assert.equal(r.state.workloads.lfm3.cpuMiB, 3072);
   } finally { await t.done(); }
 });
 

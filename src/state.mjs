@@ -10,72 +10,116 @@ import { join } from 'node:path';
 
 export const STATE_VERSION = 1;
 
-const WORKLOAD_FIELDS = new Set(['id', 'name', 'kind', 'builtin', 'tag', 'layers', 'fullGpuMiB', 'accountingGpuMiB', 'minUsefulGpuMiB', 'allowPartial', 'reserveWhenIdle', 'cpuCapable', 'cpuMiB']);
-const SETTING_FIELDS = new Set(['reservedMiB', 'gpuTotalMiB', 'drainTimeoutSec', 'minDwellSec', 'leaseTtlSec', 'leaseAcquireTimeoutSec', 'cpuReserveMiB']);
+const WORKLOAD_FIELDS = new Set(['id', 'name', 'kind', 'builtin', 'tag', 'layers', 'fullGpuMiB', 'accountingGpuMiB', 'minUsefulGpuMiB', 'allowPartial', 'reserveWhenIdle', 'modelId', 'cpuCapable', 'cpuMiB']);
+const SETTING_FIELDS = new Set(['reservedMiB', 'gpuTotalMiB', 'drainTimeoutSec', 'minDwellSec', 'leaseTtlSec', 'leaseAcquireTimeoutSec', 'cpuReserveMiB', 'cpuTickMs']);
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/]*(:[A-Za-z0-9._-]+)?$/;
 
 export function defaultState() {
   return {
     version: STATE_VERSION,
+    // Runtime GPU-load quarantine (see manager.mjs). Absent in old state files; treated as null.
+    gpuQuarantine: null,
+    activeLease: null,
+    cpuLeases: {},
+    retirements: {},
     order: ['musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision', 'lfm3'],
     settings: {
       reservedMiB: 1500,
-      cpuReserveMiB: 1024,
       gpuTotalMiB: null,
       drainTimeoutSec: 180,
       minDwellSec: 30,
       leaseTtlSec: 1200,
       leaseAcquireTimeoutSec: 300,
+      cpuReserveMiB: 1024,
+      cpuTickMs: 500,
     },
-    cpuLease: null,
     workloads: {
       musetalk: {
         id: 'musetalk', name: 'MuseTalk lip-sync', kind: 'job', builtin: true,
         fullGpuMiB: 2570, minUsefulGpuMiB: 2570, allowPartial: false, reserveWhenIdle: false,
+        modelId: 'musetalk', cpuCapable: false, cpuMiB: 0,
       },
       // Sequential image offload and complete tiny-video encoder+diffusion peaks, plus process/context margin.
       // The prior800MiB LTX figure excluded the streamed T5 encoder; full-pipeline trials invalidate it.
       sd15: {
         id: 'sd15', name: 'Stable Diffusion 1.5 images', kind: 'job', builtin: true,
         fullGpuMiB: 1800, minUsefulGpuMiB: 1800, allowPartial: false, reserveWhenIdle: false,
+        modelId: 'sd15', cpuCapable: true, cpuMiB: 4096,
       },
       ltxvideo: {
         id: 'ltxvideo', name: 'LTX-Video 2B clips', kind: 'job', builtin: true,
         fullGpuMiB: 1800, minUsefulGpuMiB: 1800, allowPartial: false, reserveWhenIdle: false,
+        modelId: 'ltxvideo', cpuCapable: false, cpuMiB: 0,
       },
       // Quality trials 2026-11-02: whole GPU ~3656MiB (FLUX) /3817MiB (LTX98), including ~880MiB desktop.
       // These reserve conservative per-process budgets, not the on-disk weight sizes. Never reserve while idle.
       flux2: {
         id: 'flux2', name: 'FLUX.2 Klein 4B Q4 images (512)', kind: 'job', builtin: true,
         fullGpuMiB: 2900, minUsefulGpuMiB: 2900, allowPartial: false, reserveWhenIdle: false,
+        modelId: 'flux2', cpuCapable: false, cpuMiB: 0,
       },
       sdxl: {
         id: 'sdxl', name: 'SDXL-Lightning 4-step images (1024)', kind: 'job', builtin: true,
         fullGpuMiB: 1600, minUsefulGpuMiB: 1600, allowPartial: false, reserveWhenIdle: false,
+        modelId: 'sdxl', cpuCapable: false, cpuMiB: 0,
       },
       ltx098: {
         id: 'ltx098', name: 'LTX-Video 0.9.8 experimental motion', kind: 'job', builtin: true,
         fullGpuMiB: 3072, minUsefulGpuMiB: 3072, allowPartial: false, reserveWhenIdle: false,
+        modelId: 'ltx098', cpuCapable: false, cpuMiB: 0,
       },
       immichvision: {
-        id: 'immichvision', name: 'Immich vision — Qwen3-VL 2B', kind: 'job', builtin: true,
+        id: 'immichvision', name: 'Qwen3-VL 4B', kind: 'job', builtin: true,
         fullGpuMiB: 2900, minUsefulGpuMiB: 2900, allowPartial: false, reserveWhenIdle: false,
+        modelId: 'immichvision', cpuCapable: false, cpuMiB: 0,
       },
       lfm3: {
         id: 'lfm3', name: 'LFM3 1.7B (Ollama)', kind: 'ollama', builtin: true,
-        // fullGpuMiB is what Ollama itself reports; the real process holds more (measured ~2062 MiB at a 70k
-        // window, see Setup/gpu-manager.md). A live install should set the measured figure in the GUI.
-        tag: 'lfm3:1.7b-100000', layers: 24, fullGpuMiB: 1200, minUsefulGpuMiB: 400, allowPartial: true,
+        // Planner estimate remains separate from the measured full-process footprint (~2442 MiB observed).
+        tag: 'lfm3:1.7b-100000', layers: 24, fullGpuMiB: 1200, accountingGpuMiB: 2450, minUsefulGpuMiB: 400, allowPartial: true,
+        modelId: 'lfm3', cpuCapable: true, cpuMiB: 3072,
       },
     },
   };
+}
+
+export function normalizeWorkload(def, defaults = defaultState()) {
+  const out = { ...def };
+  const builtin = defaults.workloads?.[out.id];
+  if (out.id === 'lfm3' && out.builtin === true && out.tag === builtin?.tag) {
+    if (out.accountingGpuMiB === undefined && builtin.accountingGpuMiB !== undefined) out.accountingGpuMiB = builtin.accountingGpuMiB;
+    if (out.fullGpuMiB === builtin.accountingGpuMiB && builtin.accountingGpuMiB !== builtin.fullGpuMiB) out.fullGpuMiB = builtin.fullGpuMiB;
+  }
+  if (!out.modelId) out.modelId = out.id;
+  if (out.cpuCapable === undefined) out.cpuCapable = builtin?.cpuCapable ?? (out.kind === 'ollama');
+  if (out.cpuMiB === undefined) out.cpuMiB = builtin?.cpuMiB ?? (out.cpuCapable ? 4096 : 0);
+  return out;
+}
+
+export function normalizeState(state) {
+  const defaults = defaultState();
+  // 0.2 stored a single CPU lease as `cpuLease`.
+  if (Object.hasOwn(state, 'cpuLease')) {
+    const l = state.cpuLease;
+    if (l && typeof l === 'object' && typeof l.jobId === 'string' && !state.cpuLeases?.[l.jobId]) {
+      state.cpuLeases = { ...state.cpuLeases, [l.jobId]: { id: l.leaseId, jobId: l.jobId, holder: l.holder, mode: 'cpu', state: 'active', requestedAt: l.requestedAt, lastHeartbeat: l.lastHeartbeat } };
+    }
+    delete state.cpuLease;
+  }
+  for (const [id, workload] of Object.entries(state.workloads || {})) state.workloads[id] = normalizeWorkload(workload, defaults);
+  if (state.settings && typeof state.settings === 'object') {
+    if (state.settings.cpuReserveMiB === undefined) state.settings.cpuReserveMiB = defaults.settings.cpuReserveMiB;
+    if (state.settings.cpuTickMs === undefined) state.settings.cpuTickMs = defaults.settings.cpuTickMs;
+  }
+  return state;
 }
 
 // Older state files predate some built-in workloads. Add the missing ones without touching anything the owner
 // changed; new entries go right after the last existing job (so they sit with the other jobs and never outrank
 // anything the owner arranged above them).
 export function addMissingBuiltins(state) {
+  normalizeState(state);
   const defaults = defaultState();
   let migrated = false;
   for (const id of defaults.order) {
@@ -100,14 +144,15 @@ export function validateWorkloadDef(def) {
   if (typeof def.name !== 'string' || !def.name.trim() || def.name.length > 80) errors.push('name must be 1-80 characters');
   if (def.kind !== 'ollama' && def.kind !== 'job') errors.push("kind must be 'ollama' or 'job'");
   if (!isInt(def.fullGpuMiB, 1, 65536)) errors.push('fullGpuMiB must be an integer 1-65536');
-  if (def.accountingGpuMiB !== undefined && !isInt(def.accountingGpuMiB, 1, 262144)) errors.push('accountingGpuMiB must be an integer 1-262144');
+  if (def.accountingGpuMiB !== undefined && !isInt(def.accountingGpuMiB, 1, 65536)) errors.push('accountingGpuMiB must be an integer 1-65536');
   if (!isInt(def.minUsefulGpuMiB, 0, 65536) || (isInt(def.fullGpuMiB, 1, 65536) && def.minUsefulGpuMiB > def.fullGpuMiB)) {
     errors.push('minUsefulGpuMiB must be an integer 0..fullGpuMiB');
   }
   if (typeof def.allowPartial !== 'boolean') errors.push('allowPartial must be a boolean');
+  if (def.modelId !== undefined && (typeof def.modelId !== 'string' || !def.modelId || def.modelId.length > 128 || def.modelId.includes('..'))) errors.push('modelId must be a string of 1-128 characters without ..');
   if (def.cpuCapable !== undefined && typeof def.cpuCapable !== 'boolean') errors.push('cpuCapable must be a boolean');
-  if (def.cpuMiB !== undefined && !isInt(def.cpuMiB, 1, 262144)) errors.push('cpuMiB must be an integer 1-262144');
-  if (def.cpuCapable === true && def.cpuMiB === undefined) errors.push('cpuMiB is required when cpuCapable is true');
+  if (def.cpuMiB !== undefined && !isInt(def.cpuMiB, 0, 65536)) errors.push('cpuMiB must be an integer 0-65536');
+  if (def.cpuCapable === true && !isInt(def.cpuMiB, 1, 65536)) errors.push('a CPU-capable workload needs cpuMiB 1-65536');
   if (def.builtin !== undefined && typeof def.builtin !== 'boolean') errors.push('builtin must be a boolean');
   if (def.kind === 'ollama') {
     if (typeof def.tag !== 'string' || def.tag.length > 128 || !TAG_PATTERN.test(def.tag) || def.tag.includes('..')) {
@@ -127,12 +172,13 @@ export function validateSettings(settings) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return { ok: false, errors: ['settings must be an object'] };
   for (const key of Object.keys(settings)) if (!SETTING_FIELDS.has(key)) errors.push(`unknown setting: ${key}`);
   if (!isInt(settings.reservedMiB, 0, 65536)) errors.push('reservedMiB must be an integer 0-65536');
-  if (!isInt(settings.cpuReserveMiB, 0, 262144)) errors.push('cpuReserveMiB must be an integer 0-262144');
   if (settings.gpuTotalMiB !== null && !isInt(settings.gpuTotalMiB, 1, 262144)) errors.push('gpuTotalMiB must be null or an integer 1-262144');
   if (!isInt(settings.drainTimeoutSec, 1, 86400)) errors.push('drainTimeoutSec must be an integer 1-86400');
   if (!isInt(settings.minDwellSec, 0, 3600)) errors.push('minDwellSec must be an integer 0-3600');
   if (!isInt(settings.leaseTtlSec, 30, 86400)) errors.push('leaseTtlSec must be an integer 30-86400');
   if (!isInt(settings.leaseAcquireTimeoutSec, 5, 3600)) errors.push('leaseAcquireTimeoutSec must be an integer 5-3600');
+  if (!isInt(settings.cpuReserveMiB, 0, 65536)) errors.push('cpuReserveMiB must be an integer 0-65536');
+  if (!isInt(settings.cpuTickMs, 100, 60000)) errors.push('cpuTickMs must be an integer 100-60000');
   return { ok: errors.length === 0, errors };
 }
 
@@ -140,7 +186,23 @@ export function validateState(state) {
   const errors = [];
   if (!state || typeof state !== 'object' || Array.isArray(state)) return { ok: false, errors: ['state must be an object'] };
   if (state.version !== STATE_VERSION) errors.push(`version must be ${STATE_VERSION}`);
-  if (!Object.hasOwn(state, 'cpuLease')) errors.push('cpuLease must be present');
+  if (state.gpuQuarantine != null && (typeof state.gpuQuarantine !== 'object' || Array.isArray(state.gpuQuarantine) || typeof state.gpuQuarantine.model !== 'string' || !state.gpuQuarantine.model || typeof state.gpuQuarantine.reason !== 'string')) errors.push('invalid gpuQuarantine');
+  if (state.activeLease != null) {
+    const l = state.activeLease;
+    if (typeof l !== 'object' || Array.isArray(l) || typeof l.id !== 'string' || !l.id || typeof l.jobId !== 'string' || typeof l.holder !== 'string' || l.state !== 'active' || !Number.isFinite(l.requestedAt) || !Number.isFinite(l.lastHeartbeat) || state.workloads?.[l.jobId]?.kind !== 'job') errors.push('invalid activeLease');
+  }
+  if (state.cpuLeases !== undefined) {
+    if (!state.cpuLeases || typeof state.cpuLeases !== 'object' || Array.isArray(state.cpuLeases)) errors.push('invalid cpuLeases');
+    else for (const [id, l] of Object.entries(state.cpuLeases)) {
+      if (!l || typeof l !== 'object' || Array.isArray(l) || typeof l.id !== 'string' || !l.id || typeof l.jobId !== 'string' || l.jobId !== id || l.mode !== 'cpu' || l.state !== 'active' || !Number.isFinite(l.requestedAt) || !Number.isFinite(l.lastHeartbeat) || state.workloads?.[id]?.kind !== 'job') errors.push(`invalid cpuLeases.${id}`);
+    }
+  }
+  if (state.retirements !== undefined) {
+    if (!state.retirements || typeof state.retirements !== 'object' || Array.isArray(state.retirements)) errors.push('invalid retirements');
+    else for (const [id, w] of Object.entries(state.retirements)) {
+      if (!validateWorkloadDef(w).ok || w.id !== id || w.kind !== 'ollama' || state.workloads?.[id]) errors.push(`invalid retirement ${id}`);
+    }
+  }
   errors.push(...validateSettings(state.settings).errors);
   const workloads = state.workloads;
   if (!workloads || typeof workloads !== 'object' || Array.isArray(workloads)) {
@@ -150,17 +212,6 @@ export function validateState(state) {
       const r = validateWorkloadDef(def);
       for (const e of r.errors) errors.push(`workloads.${key}: ${e}`);
       if (def && def.id !== key) errors.push(`workloads.${key}: id must equal its key`);
-    }
-  }
-  if (state.cpuLease !== null) {
-    const l = state.cpuLease;
-    if (!l || typeof l !== 'object' || Array.isArray(l)) errors.push('cpuLease must be null or an object');
-    else {
-      if (typeof l.leaseId !== 'string' || !l.leaseId) errors.push('cpuLease.leaseId must be a non-empty string');
-      if (typeof l.jobId !== 'string' || workloads?.[l.jobId]?.kind !== 'job' || workloads?.[l.jobId]?.cpuCapable !== true) errors.push('cpuLease.jobId must reference a CPU-capable job');
-      if (typeof l.holder !== 'string' || !l.holder.trim() || l.holder.length > 80) errors.push('cpuLease.holder must be 1-80 characters');
-      if (l.placement !== 'cpu') errors.push('cpuLease.placement must be cpu');
-      for (const key of ['requestedAt', 'activeAt', 'lastHeartbeat']) if (!Number.isSafeInteger(l[key]) || l[key] < 0) errors.push(`cpuLease.${key} must be a non-negative integer`);
     }
   }
   const ids = workloads && typeof workloads === 'object' ? Object.keys(workloads) : [];
@@ -173,8 +224,9 @@ export function validateState(state) {
   return { ok: errors.length === 0, errors };
 }
 
-export function createStateStore({ dir }) {
+export function createStateStore({ dir, fault = () => {} }) {
   const file = join(dir, 'state.json');
+  const marker = join(dir, 'initialized');
   let queue = Promise.resolve();
   let counter = 0;
 
@@ -188,19 +240,25 @@ export function createStateStore({ dir }) {
     try {
       text = await readFile(file, 'utf8');
     } catch (err) {
-      if (err.code === 'ENOENT') return { state: defaultState(), recovered: false, migrated: false };
+      if (err.code === 'ENOENT') {
+        try { await readFile(marker); } catch (markerError) {
+          if (markerError.code === 'ENOENT') return { state: defaultState(), recovered: false, migrated: false, fresh: true };
+          throw markerError;
+        }
+        throw new Error('initialized state is missing; refusing startup');
+      }
       throw err;
     }
     let reason;
     try {
       const parsed = JSON.parse(text);
-      // Add safe defaults for settings introduced after the original schema.
-      if (parsed?.settings && parsed.settings.cpuReserveMiB === undefined) parsed.settings.cpuReserveMiB = defaultState().settings.cpuReserveMiB;
-      if (parsed && parsed.cpuLease === undefined) parsed.cpuLease = null;
+      const before = JSON.stringify(parsed);
+      normalizeState(parsed);
+      const normalized = JSON.stringify(parsed) !== before;
       const verdict = validateState(parsed);
       if (verdict.ok) {
         const migrated = addMissingBuiltins(parsed);
-        return { state: parsed, recovered: false, migrated };
+        return { state: parsed, recovered: false, migrated: migrated || normalized };
       }
       reason = `schema: ${verdict.errors.join('; ')}`;
     } catch (err) {
@@ -218,18 +276,22 @@ export function createStateStore({ dir }) {
     const tmp = join(dir, `state.json.${process.pid}.${counter}.tmp`);
     const handle = await open(tmp, 'wx', 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify(state, null, 2)}\n`);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    try {
+      try {
+        await fault('before-write');
+        await handle.writeFile(`${JSON.stringify(state, null, 2)}\n`);
+        await fault('before-file-sync');
+        await handle.sync();
+      } finally { await handle.close(); }
+      await fault('before-rename');
       await rename(tmp, file);
-    } catch (err) {
+      await fault('after-rename');
+      await chmod(file, 0o600);
+      const dirHandle = await open(dir, 'r');
+      try { await dirHandle.sync(); } finally { await dirHandle.close(); }
+      await fault('after-dir-sync');
+    } finally {
       await unlink(tmp).catch(() => {});
-      throw err;
     }
-    await chmod(file, 0o600);
   }
 
   function save(state) {
@@ -241,5 +303,17 @@ export function createStateStore({ dir }) {
     return run;
   }
 
-  return { load, save, file };
+  async function initialize(state, { fresh = false } = {}) {
+    await ensureDir();
+    let handle;
+    try { handle = await open(marker, 'wx', 0o600); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+    if (handle) {
+      try { await handle.writeFile('vram-broker initialized\n'); await handle.sync(); } finally { await handle.close(); }
+      const d = await open(dir, 'r');
+      try { await d.sync(); } finally { await d.close(); }
+    }
+    if (fresh) await save(state);
+  }
+
+  return { load, save, initialize, file };
 }

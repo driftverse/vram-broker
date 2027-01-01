@@ -104,17 +104,27 @@ export function createAppServer({
   // ---- lease endpoints ---------------------------------------------------------------------------------------
 
   async function handleLease(req, res, body, jobId, action) {
+    // Any registered job may lease; the manager rejects ids that are not kind=job workloads ("unknown job").
     if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(jobId)) return sendError(res, 400, 'Unknown job.');
     let clientGone = false;
-    res.on('close', () => { if (!res.writableFinished) clientGone = true; });
+    const controller = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) { clientGone = true; controller.abort(); } });
 
     if (action === 'acquire') {
-      if (body.allowCpuFallback !== undefined && typeof body.allowCpuFallback !== 'boolean') return sendError(res, 400, 'allowCpuFallback must be a boolean.');
-      const opts = { jobId };
+      const opts = { jobId, signal: controller.signal };
       if (typeof body.holder === 'string' && body.holder.trim()) opts.holder = body.holder.trim().slice(0, 80);
-      if (typeof body.allowCpuFallback === 'boolean') opts.allowCpuFallback = body.allowCpuFallback;
       if (body.wait !== undefined) opts.wait = body.wait === true;
       if (Number.isInteger(body.timeoutSec) && body.timeoutSec >= 1 && body.timeoutSec <= 3600) opts.timeoutSec = body.timeoutSec;
+      // CPU fallback is opt-in so callers that need the GPU to block (or the existing lease
+      // client's no-silent-CPU behavior) keep their current semantics.
+      // allowCpuFallback is the 0.2 name for the same flag.
+      if (body.allowCpuFallback !== undefined && typeof body.allowCpuFallback !== 'boolean') return sendError(res, 400, 'allowCpuFallback must be a boolean.');
+      if (body.fallback === true || body.allowCpuFallback === true) opts.fallback = true;
+      if (Number.isInteger(body.cpuFallbackAfterMs) && body.cpuFallbackAfterMs >= 0 && body.cpuFallbackAfterMs <= 3600000) {
+        opts.cpuFallbackAfterMs = body.cpuFallbackAfterMs;
+      }
+      if (body.canYield === true) opts.canYield = true; // this client stops cleanly when a heartbeat says so
+      if (body.returns === true) opts.returns = true; // a background job that asks again by itself
       const result = await manager.acquireLease(opts);
       if (result.ok && clientGone) {
         await manager.releaseLease({ leaseId: result.leaseId }).catch((err) => logger.error?.(`orphaned lease release failed: ${err.message}`));
@@ -126,7 +136,8 @@ export function createAppServer({
     }
 
     const leaseId = typeof body.leaseId === 'string' ? body.leaseId : '';
-    const result = action === 'release' ? await manager.releaseLease({ leaseId }) : await manager.heartbeatLease({ leaseId });
+    const result = action === 'release' ? await manager.releaseLease({ leaseId, ...(body.completed === true ? { completed: true } : {}) })
+      : await manager.heartbeatLease({ leaseId, ...(body.progress && typeof body.progress === 'object' ? { progress: body.progress } : {}) });
     if (result.ok) return send(res, 200, result);
     return send(res, result.code === 'unknown_lease' ? 404 : 400, result);
   }
@@ -140,7 +151,18 @@ export function createAppServer({
     if (path === '/api/order') return { methods: ['PUT'], run: async (b) => manager.setOrder(b.order) };
     if (path === '/api/settings') return { methods: ['PUT'], run: async (b) => manager.setSettings(b) };
     if (path === '/api/apply') return { methods: ['POST'], run: async () => manager.apply({ force: true }) };
+    if (path === '/api/quarantine/clear') return { methods: ['POST'], run: async (b) => manager.clearQuarantine({ reason: typeof b?.reason === 'string' ? b.reason.slice(0, 200) : 'operator requested' }) };
     if (path === '/api/workloads') return { methods: ['POST'], run: async (b) => manager.addWorkload(b) };
+    if (path === '/api/lease/stop') return { methods: ['POST'], run: async (b) => manager.stopLease({ leaseId: b.leaseId }) };
+    if (path === '/api/queue/returning/next') return { methods: ['POST'], run: async (b) => manager.runNextReturning({ jobId: b.jobId, holder: b.holder }) };
+    const queued = /^\/api\/queue\/(q\d{1,15})\/(next|switch|cancel)$/.exec(path);
+    if (queued) {
+      const ref = (b) => ({ id: queued[1], queuedAt: b.queuedAt });
+      return {
+        methods: ['POST'],
+        run: async (b) => (queued[2] === 'next' ? manager.runNext(ref(b)) : queued[2] === 'cancel' ? manager.cancelQueued(ref(b)) : manager.switchTo({ ...ref(b), leaseId: b.leaseId })),
+      };
+    }
     const wl = /^\/api\/workloads\/([^/]+)$/.exec(path);
     if (wl) {
       const id = decodeId(wl[1]);

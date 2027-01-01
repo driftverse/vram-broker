@@ -6,15 +6,6 @@ export const APPS_ARGS = Object.freeze(['--query-compute-apps=pid,process_name,u
 
 const MIB_FIELD = /^(\d{1,9})(?:\s*MiB)?$/i;
 
-// Linux reports MemAvailable in kB; return whole MiB or null when the value is absent/invalid.
-export function parseMemAvailable(text) {
-  if (typeof text !== 'string') return null;
-  const match = /^MemAvailable:\s*(\d+)\s+kB\s*$/mi.exec(text);
-  if (!match) return null;
-  const kib = Number(match[1]);
-  return Number.isSafeInteger(kib) ? Math.floor(kib / 1024) : null;
-}
-
 const lines = (text) => (typeof text === 'string' ? text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : []);
 
 // First GPU only (this machine has one). Returns null when the output is not three integers.
@@ -47,20 +38,18 @@ export function parseComputeApps(text) {
   return apps;
 }
 
-export function createGpuProbe({ run, now = Date.now, readMeminfo = async () => null }) {
+export function createGpuProbe({ run, now = Date.now }) {
   return {
     async snapshot() {
       const at = now();
-      let memAvailableMiB = null;
-      try { memAvailableMiB = parseMemAvailable(await readMeminfo()); } catch { /* unavailable means CPU admission fails closed */ }
       let memory;
       try {
         const { stdout } = await run('nvidia-smi', MEMORY_ARGS);
         memory = parseMemory(stdout);
       } catch (err) {
-        return { ok: false, at, memAvailableMiB, error: String(err?.message || err) };
+        return { ok: false, at, error: String(err?.message || err) };
       }
-      if (!memory) return { ok: false, at, memAvailableMiB, error: 'could not parse nvidia-smi memory output' };
+      if (!memory) return { ok: false, at, error: 'could not parse nvidia-smi memory output' };
       let apps = [];
       let appsError;
       try {
@@ -69,7 +58,7 @@ export function createGpuProbe({ run, now = Date.now, readMeminfo = async () => 
       } catch (err) {
         appsError = String(err?.message || err);
       }
-      return { ok: true, at, ...memory, memAvailableMiB, apps, ...(appsError ? { appsError } : {}) };
+      return { ok: true, at, ...memory, apps, ...(appsError ? { appsError } : {}) };
     },
   };
 }

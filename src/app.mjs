@@ -1,29 +1,32 @@
 // Assembles router + manager + HTTP server. One process, two loopback listeners:
-//   router  (config.routerPort, default 11434): the Ollama API that Hindsight and Hermes already use
+//   router  (config.routerPort, default 11434): the Ollama API your clients already use
 //   manager (config.localPort,  default 3017):  GUI + JSON API (published as gpu.<domain> through Cloudflare Access)
 //
 // Start order matters: the router comes up FIRST (with no plan every request goes to the always-on CPU
 // instance, so callers are never refused), then the manager observes the machine and moves models to
 // where the priority list says, then the GUI/API opens.
 
+import { readFile } from 'node:fs/promises';
 import { createRouter } from './router.mjs';
 import { createManager } from './manager.mjs';
+import { createProcMemory } from './memory.mjs';
 import { createOllamaAdapter } from './ollama.mjs';
 import { createGpuProbe } from './probe.mjs';
 import { createSafeRunner } from './system.mjs';
 import { createStateStore } from './state.mjs';
 import { createAppServer } from './server.mjs';
-import { readFile } from 'node:fs/promises';
 
 export const OLLAMA_UNITS = Object.freeze(['hermes-ollama-gpu.service', 'hermes-ollama-cpu.service']);
 
-export async function startApp({ config, runner, readMeminfo = () => readFile('/proc/meminfo', 'utf8'), publicDir, authDeps, logger = console }) {
+export async function startApp({ config, runner, publicDir, authDeps, logger = console }) {
   const cfg = { ...config };
   const store = createStateStore({ dir: cfg.stateDir });
   const router = createRouter({ backends: { gpu: cfg.gpuBackend, cpu: cfg.cpuBackend } });
   const ollama = createOllamaAdapter({ urls: { gpu: cfg.gpuBackend, cpu: cfg.cpuBackend } });
-  const probe = createGpuProbe({ run: runner ?? createSafeRunner({ allowedUnits: [...OLLAMA_UNITS] }), readMeminfo });
-  const manager = createManager({ store, router, ollama, probe, reconcileMs: cfg.reconcileMs });
+  const probe = createGpuProbe({ run: runner ?? createSafeRunner({ allowedUnits: [...OLLAMA_UNITS] }) });
+  const cpuMemory = createProcMemory();
+  const bootId = await readFile('/proc/sys/kernel/random/boot_id', 'utf8').then((t) => t.trim(), () => null);
+  const manager = createManager({ store, router, ollama, probe, cpuMemory, reconcileMs: cfg.reconcileMs, timingsDir: cfg.stateDir, bootId });
 
   const routerPort = await router.listen(cfg.routerPort);
   let server = null;
@@ -40,8 +43,9 @@ export async function startApp({ config, runner, readMeminfo = () => readFile('/
       router,
       async stop() {
         await server.close();
+        const routerClosing = router.close(); // stop accepting before stopping placement workers
         await manager.stop();
-        await router.close();
+        await routerClosing; // preserve existing streams
       },
     };
   } catch (err) {

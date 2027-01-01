@@ -7,6 +7,8 @@ test('vision is an idle lease job and migration preserves existing choices',()=>
  assert.equal(s.workloads.immichvision?.kind,'job');
  assert.equal(s.workloads.immichvision.reserveWhenIdle,false);
  assert.equal(s.workloads.immichvision.fullGpuMiB,2900);
+ assert.equal(s.workloads.immichvision.cpuCapable,false,'the current vision host launches a CUDA-only llama-server and must not be admitted on CPU');
+ assert.equal(s.workloads.immichvision.cpuMiB,0);
  delete s.workloads.immichvision;s.order=s.order.filter(x=>x!=='immichvision');
  const previous=s.order.slice();s.settings.reservedMiB=1024;
  assert.equal(addMissingBuiltins(s),true);

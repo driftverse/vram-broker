@@ -1,9 +1,9 @@
-# Router (11434, what Hindsight and everything else already call) + manager + GUI (3017, gpu.example.com).
-# Copy the Cloudflare Access values from open-higgsfield.service pattern once the gpu.example.com Access app
+# Router (11434) + manager + GUI (3017, gpu.example.com).
+# Copy the Cloudflare Access values from your Access application once the gpu.example.com Access app
 # exists: the audience tag is specific to THIS app. Until all three are set the public host answers 503;
 # local access on 127.0.0.1:3017 keeps working.
 [Unit]
-Description=Hermes GPU priority manager, Ollama router and GUI (loopback only)
+Description=vram-broker: GPU priority manager, Ollama router and GUI (loopback only)
 After=network.target hermes-ollama-gpu.service hermes-ollama-cpu.service
 Wants=hermes-ollama-gpu.service hermes-ollama-cpu.service
 

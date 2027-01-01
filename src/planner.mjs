@@ -3,7 +3,8 @@
 // Walks the ordered workload list; every ACTIVE workload takes min(fullGpuMiB, remaining).
 //   full allocation                         -> mode 'gpu'
 //   less, allowPartial, >= minUsefulGpuMiB  -> mode 'partial' (gpuLayers in [1, layers-1])
-//   otherwise                               -> mode 'cpu' (0 MiB)
+//   otherwise, CPU execution is supported  -> mode 'cpu' (0 MiB)
+//   otherwise                               -> mode 'blocked' (GPU-only job cannot fit)
 // Inactive workloads are 'idle' with 0 MiB and consume nothing.
 //
 // Budget = gpuTotalMiB - max(reservedMiB, externalUsedMiB). `reservedMiB` already covers the
@@ -53,12 +54,15 @@ export function planWorkloads({ workloads, gpuTotalMiB, reservedMiB, externalUse
         : alloc < nonNeg(w.minUsefulGpuMiB)
           ? `a split needs at least ${nonNeg(w.minUsefulGpuMiB)} MiB to be worthwhile`
           : 'its layer count is unknown, so it cannot be split';
+      const cpuAvailable = w.kind === 'ollama' || w.cpuCapable === true;
       placements.push({
         ...base,
-        mode: 'cpu',
+        mode: cpuAvailable ? 'cpu' : 'blocked',
         gpuMiB: 0,
         gpuLayers: 0,
-        reason: `Only ${alloc} of ${need} MiB of GPU are left${heldBy} and ${why}; running on the CPU.`,
+        reason: cpuAvailable
+          ? `Only ${alloc} of ${need} MiB of GPU are left${heldBy} and ${why}; running on the CPU.`
+          : `Only ${alloc} of ${need} MiB of GPU are left${heldBy} and ${why}; CPU fallback is not enabled for this workload.`,
       });
     }
     higherActive = [...higherActive, w.id];

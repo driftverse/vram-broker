@@ -27,7 +27,7 @@ export function createWorld({ totalMiB = 4096, desktopMiB = 1500 } = {}) {
       if (args[0].startsWith('--query-gpu')) return { stdout: `${world.totalMiB}, ${world.usedMiB()}, ${world.freeMiB()}\n` };
       if (args[0].startsWith('--query-compute-apps')) {
         const apps = [...world.servers.gpu.loaded.values()].map((m) => `4242, /usr/local/bin/ollama, ${Math.ceil(m.sizeVram / MiB)}`);
-        if (world.jobMiB) apps.push(`5151, python3, ${world.jobMiB}`);
+        if (world.jobMiB) apps.push(`5151, ${world.jobName || 'python3'}, ${world.jobMiB}`);
         return { stdout: `${apps.join('\n')}\n` };
       }
       throw new Error('unexpected nvidia-smi args');
@@ -53,6 +53,8 @@ async function fakeOllama(world, role) {
     fail: {}, // path -> status code to answer with
     failLoad: new Set(), // model names whose load answers HTTP 500
     gate: null, // optional promise that /api/generate waits on
+    streamGate: null, // optional promise after the first streamed response chunk
+    ignoreAbort: false, // if true, a client disconnect does not stop the load (simulates an Ollama build that ignores cancellation)
     vramBytes: () => (role === 'gpu' ? [...loaded.values()].reduce((s, m) => s + m.sizeVram, 0) : 0),
   };
 
@@ -85,28 +87,45 @@ async function fakeOllama(world, role) {
       return send(200, { status: 'success' });
     }
     if (req.method === 'POST' && path === '/api/generate') {
-      // Like real Ollama failing to allocate compute buffers: the load itself errors out.
-      if (srv.failLoad.has(body.model) && body.keep_alive !== 0) return send(500, { error: 'llama-server process has terminated: failed to allocate Vulkan0 buffer' });
-      if (srv.gate) await srv.gate;
-      if (srv.delayMs) await new Promise((r) => setTimeout(r, srv.delayMs));
-      const entry = world.catalog.get(body.model);
-      if (!entry) return send(404, { error: `model '${body.model}' not found` });
-      if (body.keep_alive === 0) {
-        loaded.delete(body.model);
-        return send(200, { model: body.model, done: true, done_reason: 'unload' });
-      }
-      if (!loaded.has(body.model)) {
-        let sizeVram = 0;
-        if (role === 'gpu') {
-          const want = entry.numGpu !== undefined ? Math.min(entry.numGpu, entry.layers) / entry.layers : 1;
-          const wantBytes = Math.floor(entry.size * want);
-          const freeBytes = Math.max(0, world.freeMiB() * MiB);
-          // Real Ollama silently places fewer layers when memory is short instead of failing.
-          sizeVram = Math.min(wantBytes, freeBytes);
+      const performLoad = async () => {
+        if (srv.gate) await srv.gate;
+        if (srv.delayMs) await new Promise((r) => setTimeout(r, srv.delayMs));
+        // Like real Ollama failing to allocate compute buffers: the load itself errors out.
+        if (srv.failLoad.has(body.model) && body.keep_alive !== 0) return send(500, { error: 'llama-server process has terminated: failed to allocate Vulkan0 buffer' });
+        const entry = world.catalog.get(body.model);
+        if (!entry) return send(404, { error: `model '${body.model}' not found` });
+        if (body.keep_alive === 0) {
+          loaded.delete(body.model);
+          return send(200, { model: body.model, done: true, done_reason: 'unload' });
         }
-        loaded.set(body.model, { name: body.model, size: entry.size, sizeVram, expiresAt: '2999-01-01T00:00:00Z' });
+        if (!loaded.has(body.model)) {
+          let sizeVram = 0;
+          if (role === 'gpu') {
+            const want = entry.numGpu !== undefined ? Math.min(entry.numGpu, entry.layers) / entry.layers : 1;
+            const wantBytes = Math.floor(entry.size * want);
+            const freeBytes = Math.max(0, world.freeMiB() * MiB);
+            // Real Ollama silently places fewer layers when memory is short instead of failing.
+            sizeVram = Math.min(wantBytes, freeBytes);
+          }
+          loaded.set(body.model, { name: body.model, size: entry.size, sizeVram, expiresAt: '2999-01-01T00:00:00Z' });
+        }
+        if (srv.streamGate && body.stream === true) {
+          res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+          res.write('{"response":"first","done":false}\n');
+          await srv.streamGate;
+          return res.end('{"response":"last","done":true}\n');
+        }
+        return send(200, { model: body.model, response: '', done: true });
+      };
+      if (srv.ignoreAbort) {
+        // Simulates an Ollama build that keeps loading after the client disappeared: the manager's
+        // abort cannot stop the allocation, which completes later and lands in VRAM. The gate lets
+        // the test decide when the late allocation actually lands.
+        await performLoad().catch(() => {});
+        return;
       }
-      return send(200, { model: body.model, response: '', done: true });
+      if (req.aborted) return; // cooperative server: the cancelled client's load never lands
+      return await performLoad();
     }
     return send(404, { error: 'not found' });
   });

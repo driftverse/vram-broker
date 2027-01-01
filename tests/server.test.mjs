@@ -27,6 +27,8 @@ function stubManager(over = {}) {
     listModels: rec('listModels', ['lfm3:1.7b', 'lfm3:1.7b-100000']),
     acquireLease: rec('acquireLease', { ok: true, leaseId: 'L1' }),
     releaseLease: rec('releaseLease', { ok: true }),
+    runNext: rec('runNext', { ok: true }), runNextReturning: rec('runNextReturning', { ok: true }), cancelQueued: rec('cancelQueued', { ok: true }),
+    stopLease: rec('stopLease', { ok: true }), switchTo: rec('switchTo', { ok: true }),
     heartbeatLease: rec('heartbeatLease', { ok: true, expiresInSec: 1200 }),
     ...over,
   };
@@ -34,7 +36,7 @@ function stubManager(over = {}) {
 }
 
 async function boot({ manager = stubManager(), config = {}, authDeps } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'hermes-gui-'));
+  const dir = await mkdtemp(join(tmpdir(), 'vram-broker-gui-'));
   await writeFile(join(dir, 'index.html'), '<!doctype html><title>t</title><script src="/app.js"></script>');
   await writeFile(join(dir, 'app.js'), 'export {};');
   await writeFile(join(dir, 'lib.js'), 'export {};');
@@ -224,30 +226,38 @@ test('leases: acquire/heartbeat/release pass their ids and options; busy and unk
   assert.equal((await lease('/api/leases/musetalk/acquire', { holder: 'a' })).status, 409);
   assert.equal((await lease('/api/leases/musetalk/release', { leaseId: 'zzz' })).status, 404);
   assert.equal((await lease('/api/leases/musetalk/heartbeat', { leaseId: 'zzz' })).status, 404);
-  assert.equal((await lease('/api/leases/Bad_Id/acquire', {})).status, 400, 'malformed job ids are rejected');
+  assert.equal((await lease('/api/leases/Bad.Id/acquire', {})).status, 400, 'malformed job ids are refused before the manager');
+  assert.equal((await lease('/api/leases/audiolisten/acquire', { holder: 'a' })).status, 409, 'any well-formed registered job id reaches the manager');
   for (const job of ['sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision']) assert.equal((await lease(`/api/leases/${job}/acquire`, { holder: 'a' })).status, 409, `${job} is a lease job`);
   assert.equal(seenRelease[0].leaseId, 'zzz');
   await s.stop();
 });
 
-test('lease acquire forwards opt-in CPU fallback and reports placement', async () => {
-  const calls = [];
-  const m = stubManager({ acquireLease: async (opts) => { calls.push(opts); return { ok: true, leaseId: 'id', placement: 'cpu' }; } });
+test('leases: acquire forwards opt-in CPU fallback settings', async () => {
+  const seen = [];
+  const m = stubManager({
+    acquireLease: async (opts) => { seen.push(opts); return { ok: true, leaseId: 'L2' }; },
+  });
   const s = await boot({ manager: m });
-  const result = await request(s.port, { method: 'POST', path: '/api/leases/musetalk/acquire', headers: { host: s.local.host, 'content-type': 'application/json' }, body: JSON.stringify({ holder: 'cpu-job', allowCpuFallback: true }) });
-  assert.equal(result.status, 200);
-  assert.equal(result.json.placement, 'cpu');
-  assert.equal(calls[0].allowCpuFallback, true);
-  await s.stop();
-});
+  const lease = (obj) => request(s.port, {
+    method: 'POST',
+    path: '/api/leases/sd15/acquire',
+    headers: { host: s.local.host, 'content-type': 'application/json' },
+    body: JSON.stringify(obj),
+  });
+  const ok = await lease({ holder: 'cpu-job', wait: true, timeoutSec: 5, fallback: true, cpuFallbackAfterMs: 1234 });
+  assert.equal(ok.status, 200);
+  assert.equal(seen[0].fallback, true);
+  assert.equal(seen[0].cpuFallbackAfterMs, 1234);
+  assert.equal(seen[0].holder, 'cpu-job');
 
-test('lease acquire rejects a non-boolean CPU fallback flag', async () => {
-  let called = false;
-  const m = stubManager({ acquireLease: async () => { called = true; return { ok: true, leaseId: 'id' }; } });
-  const s = await boot({ manager: m });
-  const result = await request(s.port, { method: 'POST', path: '/api/leases/musetalk/acquire', headers: { host: s.local.host, 'content-type': 'application/json' }, body: JSON.stringify({ allowCpuFallback: 'true' }) });
-  assert.equal(result.status, 400);
-  assert.equal(called, false);
+  // Non-opt-in or out-of-range values must not turn fallback on or inject a bad delay.
+  await lease({ holder: 'gpu-job', fallback: false, cpuFallbackAfterMs: -1 });
+  await lease({ holder: 'gpu-job2', cpuFallbackAfterMs: 999999999 });
+  assert.equal(seen[1].fallback, undefined);
+  assert.equal(seen[1].cpuFallbackAfterMs, undefined);
+  assert.equal(seen[2].fallback, undefined);
+  assert.equal(seen[2].cpuFallbackAfterMs, undefined);
   await s.stop();
 });
 
@@ -356,4 +366,43 @@ test('end to end over HTTP with the real manager: acquire, status, release', asy
   assert.equal(rel.status, 200);
   await s.stop();
   await h.stop();
+});
+
+test('queue controls are routed with the page guard values and need a matching Origin', async () => {
+  const s = await boot();
+  assert.equal((await s.send('POST', '/api/queue/q7/next', { queuedAt: 5 })).status, 200);
+  assert.equal((await s.send('POST', '/api/queue/q7/cancel', { queuedAt: 5 })).status, 200);
+  assert.equal((await s.send('POST', '/api/queue/q7/switch', { queuedAt: 5, leaseId: 'L1' })).status, 200);
+  assert.equal((await s.send('POST', '/api/lease/stop', { leaseId: 'L1' })).status, 200);
+  assert.equal((await s.send('POST', '/api/queue/returning/next', { jobId: 'sdxl', holder: 'r' })).status, 200);
+  assert.deepEqual(s.manager.calls, [
+    ['runNext', { id: 'q7', queuedAt: 5 }], ['cancelQueued', { id: 'q7', queuedAt: 5 }],
+    ['switchTo', { id: 'q7', queuedAt: 5, leaseId: 'L1' }], ['stopLease', { leaseId: 'L1' }],
+    ['runNextReturning', { jobId: 'sdxl', holder: 'r' }],
+  ]);
+  s.manager.calls.length = 0;
+  assert.equal((await s.send('POST', '/api/queue/q7/next', { queuedAt: 5 }, { origin: 'https://evil.example' })).status, 403);
+  assert.equal((await s.send('POST', '/api/queue/../next', {})).status, 404);
+  assert.equal((await s.send('POST', '/api/queue/q7/explode', {})).status, 404);
+  assert.equal((await s.get('/api/queue/q7/next')).status, 405);
+  assert.equal(s.manager.calls.length, 0);
+  await s.stop();
+});
+
+test('a lease client can say it stops cleanly; anything but true is ignored', async () => {
+  const s = await boot();
+  await s.send('POST', '/api/leases/sd15/acquire', { holder: 'x', canYield: true });
+  await s.send('POST', '/api/leases/sd15/acquire', { holder: 'x', canYield: 'yes' });
+  assert.deepEqual(s.manager.calls.map((c) => c[1].canYield), [true, undefined]);
+  await s.stop();
+});
+
+test('progress and completion are passed on only in their expected shape', async () => {
+  const s = await boot();
+  await s.send('POST', '/api/leases/sd15/heartbeat', { leaseId: 'L', progress: { stage: 'x' } });
+  await s.send('POST', '/api/leases/sd15/heartbeat', { leaseId: 'L', progress: 'x' });
+  await s.send('POST', '/api/leases/sd15/release', { leaseId: 'L', completed: true });
+  await s.send('POST', '/api/leases/sd15/release', { leaseId: 'L', completed: 1 });
+  assert.deepEqual(s.manager.calls.map((c) => c[1]), [{ leaseId: 'L', progress: { stage: 'x' } }, { leaseId: 'L' }, { leaseId: 'L', completed: true }, { leaseId: 'L' }]);
+  await s.stop();
 });

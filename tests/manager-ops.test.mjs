@@ -1,5 +1,6 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { createManager } from '../src/manager.mjs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { harness, until } from './helpers/harness.mjs';
@@ -42,6 +43,13 @@ const steady = async (opts) => {
   await h.settle();
   return h;
 };
+
+test('classification: numeric base-tag suffix is not mistaken for a partial-layer variant', async () => {
+  const h = await steady();
+  const actual = wl(await h.manager.status(), 'lfm3').actual;
+  assert.equal(actual.mode, 'gpu');
+  assert.equal(actual.gpuLayers, null);
+});
 
 // ---- dwell -------------------------------------------------------------------------------------
 
@@ -123,7 +131,13 @@ test('preload failure: router is NOT flipped to the GPU; retried with backoff, t
   assert.equal(h.ops('load').filter((j) => j.instance === 'gpu').length, attempts);
 
   delete h.world.servers.gpu.fail['/api/generate'];
-  await advanceUntil(h, async () => h.router.getPlan(LFM3)?.route === 'gpu', { stepMs: 2000, maxSteps: 30 });
+  // Fail closed: the failed preload quarantined the GPU, so new allocations/leases stay blocked until
+  // the operator clears it (a failed load may still have held memory). Then the retry lands.
+  s = await h.manager.status();
+  assert.ok(s.quarantine, 'a failed preload must quarantine the GPU');
+  const cleared = await h.manager.clearQuarantine({ reason: 'preload test: failed load known not to hold memory' });
+  assert.equal(cleared.ok, true, `clear failed preload quarantine: ${JSON.stringify(cleared)}`);
+  await advanceUntil(h, async () => wl(await h.manager.status(), 'lfm3').actual.mode === 'gpu', { stepMs: 2000, maxSteps: 60 });
   await h.settle();
   s = await h.manager.status();
   assert.equal(wl(s, 'lfm3').actual.mode, 'gpu');
@@ -198,12 +212,14 @@ test('reserveWhenIdle keeps the GPU reserved for MuseTalk even without a lease',
 
 // ---- leases: ttl + heartbeat -----------------------------------------------------------------
 
-test('lease expires without heartbeats and placements are restored; heartbeats keep it alive', async () => {
+test('a silent job keeps the GPU while its memory is in use, and loses the lease once it is gone', async () => {
   const h = await make({ mutate: (s) => { s.settings.leaseTtlSec = 30; } });
   await h.manager.start();
   await h.settle();
   const r = await drive(h, h.manager.acquireLease({ holder: 'crashy' }));
   assert.equal(r.ok, true);
+  assert.equal(r.placement, 'gpu');
+  h.world.startJob(2400);
 
   await h.clock.advance(20_000);
   assert.deepEqual(await h.manager.heartbeatLease({ leaseId: r.leaseId }), { ok: true, expiresInSec: 30 });
@@ -211,14 +227,42 @@ test('lease expires without heartbeats and placements are restored; heartbeats k
   await h.manager.reconcile();
   assert.ok((await h.manager.status()).lease, 'still alive thanks to the heartbeat');
 
+  await h.clock.advance(150_000);
+  await h.manager.reconcile();
+  assert.equal((await h.manager.status()).lease.id, r.leaseId, 'silent, but its memory is still in use');
+  h.world.stopJob();
   await advanceUntil(h, async () => (await h.manager.status()).lease === null, { stepMs: 5000, maxSteps: 30 });
   await advanceUntil(h, async () => h.world.servers.gpu.loaded.has(LFM3), { stepMs: 2000, maxSteps: 40 });
   await h.settle();
   const s = await h.manager.status();
-  assert.ok(s.events.some((e) => e.type === 'lease' && /expired/i.test(e.message)));
   assert.equal(wl(s, 'lfm3').actual.mode, 'gpu');
+  assert.ok(s.events.some((e) => /the lease expired/.test(e.message)));
+  assert.equal((await h.store.load()).state.activeLease, null);
   assert.deepEqual(await h.manager.heartbeatLease({ leaseId: r.leaseId }), { ok: false, reason: 'unknown or expired lease', code: 'unknown_lease' });
   assert.equal((await h.manager.releaseLease({ leaseId: r.leaseId })).ok, false);
+});
+
+test('after a restart a holder gets a full TTL to check in; after a reboot its lease is gone at once', async () => {
+  const h = await make({ mutate: (s) => { s.settings.leaseTtlSec = 30; } });
+  const boot = (bootId) => createManager({ store: h.store, router: h.router, ollama: h.ollama, probe: h.probe, clock: h.clock, bootId });
+  const first = boot('boot-1');
+  await first.start();
+  await first.idle();
+  const r = await drive(h, first.acquireLease({ holder: 'x' }));
+  assert.equal(r.ok, true);
+  h.world.startJob(2400);
+  await first.stop();
+  await h.clock.advance(600_000);
+  const second = boot('boot-1');
+  await second.start();
+  await second.reconcile();
+  assert.equal((await second.status()).lease.id, r.leaseId);
+  await second.stop();
+  const third = boot('boot-2');
+  await third.start();
+  assert.equal((await third.status()).lease, null);
+  assert.equal((await h.store.load()).state.activeLease, null);
+  await third.stop();
 });
 
 // ---- CRUD ----------------------------------------------------------------------------------
@@ -256,7 +300,8 @@ test('addWorkload: tag must exist on the CPU instance; fields validated; appende
   await assert.rejects(h.manager.addWorkload({ ...def, tag: LFM3 }), /already/i);
   await assert.rejects(h.manager.addWorkload({ ...def, id: 'lfm3' }), /already/i);
   await assert.rejects(h.manager.addWorkload({ ...def, layers: undefined, allowPartial: true }), /layers/);
-  await assert.rejects(h.manager.addWorkload({ ...def, kind: 'video' }), /kind/);
+  await assert.rejects(h.manager.addWorkload({ ...def, kind: 'weird' }), /kind/);
+  await assert.rejects(h.manager.addWorkload({ ...def, kind: 'job' }), /no Ollama tag/); // jobs must not carry a tag
 
   await h.manager.addWorkload(def);
   await h.settle();
@@ -269,7 +314,7 @@ test('addWorkload: tag must exist on the CPU instance; fields validated; appende
 });
 
 test('removeWorkload: built-ins are protected; custom ones are drained, unloaded and forgotten', async () => {
-  const h = await steady();
+  const h = await steady({ world: { totalMiB: 8192 } });
   await assert.rejects(h.manager.removeWorkload('lfm3'), (e) => e.status === 403 && /built-in/i.test(e.message));
   await assert.rejects(h.manager.removeWorkload('musetalk'), /built-in/i);
   await assert.rejects(h.manager.removeWorkload('ghost'), (e) => e.status === 404);
@@ -283,7 +328,7 @@ test('removeWorkload: built-ins are protected; custom ones are drained, unloaded
   await h.manager.removeWorkload('tiny');
   await h.settle();
   assert.ok(!h.world.servers.gpu.loaded.has('tiny:1b'));
-  assert.ok(!h.world.servers.cpu.loaded.has('tiny:1b'));
+  assert.ok(h.world.servers.cpu.loaded.has('tiny:1b'), 'CPU model is left available for active and future requests');
   assert.equal(h.router.getPlan('tiny:1b'), null);
   assert.ok(h.journal.findIndex((j) => j.op === 'drain') < h.journal.findIndex((j) => j.op === 'unload'));
   assert.deepEqual((await h.store.load()).state.order, ['musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision', 'lfm3']);
@@ -302,6 +347,17 @@ test('updateWorkload: allowPartial and sizes can be edited; tag and id cannot', 
 
 // ---- status + state recovery ---------------------------------------------------------------
 
+test('status: an unrelated Ollama-path GPU process is external even with an empty backend', async () => {
+  const h = await make({ mutate: (s) => { s.settings.reservedMiB = 4096; } });
+  h.world.jobName = '/srv/ollama/vision-runner';
+  h.world.startJob(2000);
+  await h.manager.start();
+  await h.settle();
+  const s = await h.manager.status();
+  assert.equal(s.vram.managedMiB, 0);
+  assert.equal(s.vram.externalMiB, s.vram.usedMiB);
+});
+
 test('status: backend health, vram numbers, router counters and the event log are all reported', async () => {
   const h = await steady();
   await h.world.servers.cpu.stop();
@@ -311,7 +367,8 @@ test('status: backend health, vram numbers, router counters and the event log ar
   assert.match(s.backends.cpu.error, /ECONNREFUSED/);
   assert.equal(s.vram.totalMiB, 4096);
   assert.equal(s.vram.usedMiB, 1500 + Math.ceil(LFM3_SIZE / 1048576));
-  assert.equal(s.vram.externalMiB, 1500);
+  assert.equal(s.vram.externalMiB, 230);
+  assert.equal(s.vram.schedulingExternalMiB, 230);
   assert.equal(s.vram.reservedMiB, 1500);
   assert.ok(s.router.totals && s.router.inflight);
   assert.ok(Array.isArray(s.events) && s.events.length > 0);
@@ -320,14 +377,10 @@ test('status: backend health, vram numbers, router counters and the event log ar
   h.world.servers.cpu.stop = async () => {}; // already stopped
 });
 
-test('state recovery: a corrupt state file is reported in the event log and defaults are used', async () => {
+test('state recovery: a corrupt state file prevents manager startup', async () => {
   const h = await make();
   await writeFile(join(h.dir, 'state.json'), '{{{ nope');
-  await h.manager.start();
-  await h.settle();
-  const s = await h.manager.status();
-  assert.ok(s.events.some((e) => e.type === 'state' && /state\.json\.bad/.test(e.message)));
-  assert.deepEqual(s.workloads.map((w) => w.id), ['musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision', 'lfm3']);
+  await assert.rejects(h.manager.start(), /saved state is corrupt/);
 });
 
 test('the event log never grows past 100 entries', async () => {
@@ -340,7 +393,7 @@ test('the event log never grows past 100 entries', async () => {
 // ---- split that cannot load ----------------------------------------------------------------------
 
 test('split load fails (compute buffers do not fit): LFM3 settles on the CPU, says why, and does not retry every cycle', async () => {
-  const h = await make({ world: { desktopMiB: 2900 } });
+  const h = await make({ world: { desktopMiB: 2910 } });
   h.world.servers.gpu.failLoad.add('lfm3:1.7b-100000-g23');
   await h.manager.start();
   await h.settle();
@@ -362,7 +415,7 @@ test('split load fails (compute buffers do not fit): LFM3 settles on the CPU, sa
 });
 
 test('split load failed earlier: when clearly more GPU memory frees up, the model is tried on the GPU again', async () => {
-  const h = await make({ world: { desktopMiB: 2900 } });
+  const h = await make({ world: { desktopMiB: 2910 } });
   h.world.servers.gpu.failLoad.add('lfm3:1.7b-100000-g23');
   await h.manager.start();
   await h.settle();
@@ -371,17 +424,20 @@ test('split load failed earlier: when clearly more GPU memory frees up, the mode
   h.world.servers.gpu.failLoad.clear();
   h.world.desktopMiB = 1500; // the desktop gave memory back: now there is room for everything
   await h.manager.apply({ force: true });
-  await advanceUntil(h, async () => wl(await h.manager.status(), 'lfm3').actual.mode === 'gpu', { stepMs: 5000, maxSteps: 60 });
-  assert.equal(wl(await h.manager.status(), 'lfm3').routed, 'gpu');
+  // The failed split crashed and gave its memory back, so nothing needs clearing by hand.
+  await advanceUntil(h, async () => { const st = await h.manager.status(); return wl(st, 'lfm3').actual.mode === 'gpu' && wl(st, 'lfm3').routed === 'gpu' && !st.quarantine; }, { stepMs: 5000, maxSteps: 60 });
+  const s = await h.manager.status();
+  assert.equal(wl(s, 'lfm3').routed, 'gpu');
 });
 
-test('addWorkload: a custom job needs no Ollama model', async () => {
+test('addWorkload: a custom job registers without an Ollama tag, sits before the Ollama models, can lease, and can be removed', async () => {
   const h = await steady();
-  const job = { id: 'myjob', name: 'My job', kind: 'job', fullGpuMiB: 900, minUsefulGpuMiB: 900, allowPartial: false, reserveWhenIdle: false };
-  await assert.rejects(h.manager.addWorkload({ ...job, tag: 'x:1b' }), /no Ollama tag/);
-  const r = await h.manager.addWorkload(job);
-  assert.equal(r.workload.kind, 'job');
-  assert.ok((await h.store.load()).state.workloads.myjob);
-  await assert.rejects(h.manager.addWorkload(job), /already exists/);
-  await h.manager.removeWorkload('myjob');
+  const job = { id: 'audiolisten', name: 'Audio test job', kind: 'job', fullGpuMiB: 3300, minUsefulGpuMiB: 3300, allowPartial: false, reserveWhenIdle: false };
+  await h.manager.addWorkload(job);
+  await h.settle();
+  assert.deepEqual((await h.store.load()).state.order, ['musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision', 'audiolisten', 'lfm3']);
+  await assert.rejects(h.manager.addWorkload(job), /already/i);
+  await h.manager.removeWorkload('audiolisten');
+  await h.settle();
+  assert.deepEqual((await h.store.load()).state.order, ['musetalk', 'sd15', 'ltxvideo', 'flux2', 'sdxl', 'ltx098', 'immichvision', 'lfm3']);
 });

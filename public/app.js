@@ -1,8 +1,8 @@
 // GPU priority page. All content goes in through textContent / attributes (no HTML strings), every
 // decision about what to show lives in lib.js (unit-tested), this file only talks to the API and draws.
 import {
-  fmtMiB, vramSegments, placementBadge, rowNote, moveInOrder, eventView, ageText,
-  parseSettingsForm, parseWorkloadForm, parseAddForm, summaryLine,
+  fmtMiB, vramSegments, gpuAccountingNote, placementBadge, rowNote, moveInOrder, eventView, ageText,
+  parseSettingsForm, parseWorkloadForm, parseAddForm, summaryLine, queueView,
 } from './lib.js';
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +15,9 @@ let failures = 0;
 let busy = false; // a change request is in flight
 const rowEls = new Map(); // workload id -> { li, refs }
 const openDrawers = new Set();
+const queueEls = new Map(); // queue entry id -> { li, refs }, kept between polls so focus is not lost
+let runningEl = null;
+let view = { running: null, waiting: [], hold: null };
 
 // ---- tiny DOM helper -----------------------------------------------------------------------------------------
 
@@ -109,6 +112,71 @@ function renderVram(s) {
     parts.push(`${seg.label} ${seg.mib} MiB`);
   }
   bar.setAttribute('aria-label', `GPU memory, ${fmtMiB(s.vram.totalMiB)} total: ${parts.join(', ')}`);
+}
+
+function buildRunning() {
+  const refs = { name: h('span', { class: 'name' }), holder: h('span', { class: 'tag' }), detail: h('p', { class: 'facts' }) };
+  refs.fill = h('div', { class: 'fill' });
+  refs.bar = h('div', { class: 'progress', role: 'progressbar', 'aria-label': 'Job progress', 'aria-valuemin': '0', 'aria-valuemax': '100' }, refs.fill);
+  refs.ptext = h('p', { class: 'ptext' });
+  refs.warn = h('p', { class: 'pwarn', role: 'status' });
+  refs.stop = h('button', { type: 'button', class: 'danger', onclick: stopRunning }, 'Stop');
+  refs.resume = h('button', { type: 'button', onclick: resumeGpu }, 'Resume');
+  const el = h('div', { class: 'q-main' }, h('span', { class: 'badge gpu', text: 'Now' }), h('div', {}, refs.name, refs.holder, refs.bar, refs.ptext, refs.warn, refs.detail), h('div', { class: 'ctl' }, refs.resume, refs.stop));
+  return { el, refs };
+}
+
+function buildQueued(id) {
+  const refs = { place: h('span', { class: 'prio' }), name: h('span', { class: 'name' }), holder: h('span', { class: 'tag' }), detail: h('p', { class: 'facts' }) };
+  refs.next = h('button', { type: 'button', onclick: () => queueAction(id, 'next') }, 'Run next');
+  refs.swap = h('button', { type: 'button', onclick: () => queueAction(id, 'switch') }, 'Stop and switch');
+  refs.cancel = h('button', { type: 'button', class: 'danger', onclick: () => queueAction(id, 'cancel') }, 'Cancel');
+  const li = h('li', { class: 'q-main' }, refs.place, h('div', {}, refs.name, refs.holder, refs.detail), h('div', { class: 'ctl' }, refs.next, refs.swap, refs.cancel));
+  return { li, refs };
+}
+
+function renderQueue(s) {
+  view = queueView(s);
+  runningEl ||= buildRunning();
+  const r = runningEl.refs;
+  if (!runningEl.el.isConnected) $('running').append(runningEl.el);
+  r.name.textContent = view.running ? view.running.name : 'No job is running';
+  r.holder.textContent = view.running ? view.running.holder : '';
+  r.detail.textContent = view.running ? view.running.detail : view.hold || 'The chat and memory models can use the GPU.';
+  r.resume.hidden = !view.hold;
+  r.resume.disabled = busy;
+  const p = view.running?.progress || null;
+  r.bar.hidden = !p;
+  r.ptext.hidden = !p;
+  r.warn.hidden = !p?.warning;
+  r.bar.classList.toggle('moving', Boolean(p && p.pct === null && !p.warning));
+  r.fill.style.width = p && p.pct !== null ? `${p.pct}%` : '';
+  if (p && p.pct !== null) r.bar.setAttribute('aria-valuenow', String(p.pct)); else r.bar.removeAttribute('aria-valuenow');
+  r.bar.setAttribute('aria-valuetext', p?.text || '');
+  r.ptext.textContent = p?.text || '';
+  if (r.warn.textContent !== (p?.warning || '')) r.warn.textContent = p?.warning || '';
+  r.stop.hidden = !view.running?.canStop;
+  r.stop.disabled = busy;
+  const list = $('queue');
+  const ids = new Set(view.waiting.map((e) => e.id));
+  for (const [id, entry] of queueEls) if (!ids.has(id)) { entry.li.remove(); queueEls.delete(id); }
+  view.waiting.forEach((e, index) => {
+    if (!queueEls.has(e.id)) queueEls.set(e.id, buildQueued(e.id));
+    const { li, refs } = queueEls.get(e.id);
+    refs.place.textContent = String(e.place);
+    refs.name.textContent = e.name;
+    refs.holder.textContent = e.holder;
+    refs.detail.textContent = e.detail;
+    refs.next.hidden = !e.canRunNext;
+    refs.swap.hidden = !e.canSwitch;
+    refs.cancel.hidden = !e.canCancel;
+    for (const b of [refs.next, refs.swap, refs.cancel]) b.disabled = busy;
+    refs.next.setAttribute('aria-label', `Run ${e.name} next`);
+    refs.swap.setAttribute('aria-label', `Stop the running job and switch to ${e.name}`);
+    refs.cancel.setAttribute('aria-label', `Cancel ${e.name}`);
+    if (list.children[index] !== li) list.insertBefore(li, list.children[index] || null);
+  });
+  $('queue-empty').hidden = view.waiting.length > 0;
 }
 
 function failoverText(f, now) {
@@ -211,6 +279,8 @@ function renderRows(s) {
     const facts = [];
     if (w.kind === 'ollama') facts.push(`In flight: GPU ${w.inflight.gpu}, CPU ${w.inflight.cpu}.`, `Needs ${fmtMiB(w.fullGpuMiB)} for the GPU.`);
     else facts.push(`Needs ${fmtMiB(w.fullGpuMiB)} while rendering.`);
+    const accountingNote = gpuAccountingNote(w);
+    if (accountingNote) facts.push(accountingNote);
     if (w.lastFailover) facts.push(failoverText(w.lastFailover, now));
     refs.facts.textContent = facts.join(' ');
     fillDrawer(w, refs.drawer);
@@ -253,6 +323,7 @@ function render(s) {
   $('summary').textContent = summaryLine(s) || 'No models managed.';
   renderBanners(s);
   renderVram(s);
+  renderQueue(s);
   renderRows(s);
   renderEvents(s);
   renderForms(s);
@@ -294,6 +365,30 @@ async function move(id, dir) {
     const entry = rowEls.get(id);
     (dir < 0 ? entry?.refs.up : entry?.refs.down)?.focus();
   }
+}
+
+const STOP_WARNING = 'It finishes its current step, then stops. A photo review picks up where it left off; a render has to start again.';
+
+async function resumeGpu() {
+  if (!window.confirm('Let GPU jobs run again? Do this when the memory bar above shows the card is mostly free.')) return;
+  await act($('queue-msg'), () => api('POST', '/api/quarantine/clear', { reason: 'resumed on the GPU page' }), 'GPU jobs can run again.');
+}
+
+async function stopRunning() {
+  const r = view.running;
+  if (!r || !window.confirm(`Stop ${r.name}? ${STOP_WARNING} Background jobs such as the photo review ask for the GPU again shortly after.`)) return;
+  await act($('queue-msg'), () => api('POST', '/api/lease/stop', { leaseId: r.id }), 'Asked it to stop.');
+}
+
+async function queueAction(id, action) {
+  const e = view.waiting.find((x) => x.id === id);
+  if (!e) return;
+  const r = view.running;
+  if (action === 'switch' && (!r || !window.confirm(`Stop ${r.name} and run ${e.name}? ${STOP_WARNING}`))) return;
+  if (action === 'cancel' && !window.confirm(`Cancel ${e.name}? Background jobs such as the photo review may ask again later.`)) return;
+  const done = { next: `${e.name} runs next.`, switch: `Stopping ${r?.name}, then ${e.name} runs.`, cancel: `${e.name} was cancelled.` }[action];
+  if (e.resting) return void await act($('queue-msg'), () => api('POST', '/api/queue/returning/next', { jobId: e.jobId, holder: e.holder }), `${e.name} goes first when it is back in line.`);
+  await act($('queue-msg'), () => api('POST', `/api/queue/${e.id}/${action}`, { queuedAt: e.queuedAt, leaseId: r?.id }), done);
 }
 
 async function removeWorkload(id) {

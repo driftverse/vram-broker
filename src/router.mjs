@@ -4,11 +4,11 @@
 //   route 'gpu'     -> GPU backend, model name unchanged
 //   route 'partial' -> GPU backend, request JSON `model` rewritten to plan.variantTag (response untouched)
 //   route 'cpu'     -> CPU backend
-//   unknown model / GET / non-JSON body / no plan at all -> CPU backend (the router never blocks on the manager)
+//   unknown model / GET / non-JSON body / no plan at all -> CPU backend
 //
-// Failover: a connection error or a 5xx status BEFORE any response byte reaches the client is retried
-// once on the other backend (GPU failure -> CPU with the ORIGINAL model name). After the first byte has
-// been sent nothing is ever retried. If a backend dies mid-stream the client socket is destroyed so the
+// Failover: GPU connection errors or 5xx before response bytes retry on CPU with the original model.
+// CPU failures never fail over to GPU: that would bypass placement and may allocate unplanned VRAM.
+// After the first byte has been sent nothing is retried. If a backend dies mid-stream the client socket is destroyed so the
 // truncation is visible as an error rather than looking like a clean end.
 //
 // No timeouts on upstream responses: a non-streaming generation sends nothing for many minutes and must
@@ -16,8 +16,7 @@
 //
 // Design choices for non-inference endpoints:
 //   GET /api/ps   -> merged: both instances queried, each model entry tagged with `hermes_backend`
-//   GET /api/tags -> proxied to the CPU instance (same model store), GPU only if the CPU instance fails
-//   everything else without a model -> CPU first, GPU on failover
+//   GET /api/tags and everything else without a model -> CPU only
 
 import http from 'node:http';
 
@@ -76,6 +75,7 @@ export function createRouter({ backends, maxBodyBytes = MAX_BODY_BYTES, now = Da
   for (const name of BACKENDS) targets[name] = parseBackend(name, backends?.[name]);
 
   const plans = new Map(); // modelKey -> { route, variantTag }
+  let gpuAdmission = true;
   const inflight = { gpu: 0, cpu: 0 };
   const byModel = new Map(); // model -> { gpu, cpu }
   const totals = { requests: 0, failovers: 0, aborts: 0, errors: 0, tooLarge: 0 };
@@ -231,7 +231,7 @@ export function createRouter({ backends, maxBodyBytes = MAX_BODY_BYTES, now = Da
 
     const plan = model ? plans.get(modelKey(model)) : undefined;
     const route = plan?.route ?? 'cpu';
-    const primary = route === 'cpu' ? 'cpu' : 'gpu';
+    const primary = route === 'cpu' || !gpuAdmission ? 'cpu' : 'gpu';
     const bodyFor = (backend) => {
       if (backend === 'gpu' && route === 'partial' && json && plan.variantTag) {
         return Buffer.from(JSON.stringify({ ...json, model: plan.variantTag }));
@@ -257,6 +257,14 @@ export function createRouter({ backends, maxBodyBytes = MAX_BODY_BYTES, now = Da
     let outcome = await forward(ctx, primary, false);
     if (outcome.failed && !ctx.closed) {
       const other = primary === 'gpu' ? 'cpu' : 'gpu';
+      // CPU-primary requests must never create an unplanned GPU allocation. A stale
+      // plan or a gate that reopens during the CPU attempt is not authorization.
+      if (other === 'gpu') {
+        release(ctx);
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'CPU backend failed; GPU failover is not permitted' }));
+        return;
+      }
       totals.failovers += 1;
       const fo = record('failover', { from: primary, to: other, model: ctx.model, reason: outcome.reason, url: pathOf(req.url) });
       failovers.push(fo);
@@ -311,6 +319,7 @@ export function createRouter({ backends, maxBodyBytes = MAX_BODY_BYTES, now = Da
   }
 
   return {
+    setGpuAdmission(allowed) { gpuAdmission = Boolean(allowed); },
     setPlan(model, { route, variantTag } = {}) {
       if (!['gpu', 'partial', 'cpu'].includes(route)) throw new Error(`invalid route: ${route}`);
       if (route === 'partial' && !variantTag) throw new Error('partial route needs a variantTag');
@@ -370,7 +379,6 @@ export function createRouter({ backends, maxBodyBytes = MAX_BODY_BYTES, now = Da
     close() {
       return new Promise((resolve) => {
         if (!server) return resolve();
-        server.closeAllConnections?.();
         server.close(() => resolve());
       });
     },

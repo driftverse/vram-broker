@@ -7,6 +7,13 @@ export function fmtMiB(n) {
   return finite(n) ? `${n.toLocaleString('en-US')} MiB` : '—';
 }
 
+export function gpuAccountingNote(w) {
+  const reported = w?.actual?.gpuMiB;
+  const accounted = w?.actual?.accountedGpuMiB;
+  if (!finite(reported) || !finite(accounted) || accounted <= reported) return null;
+  return `Ollama reports ${fmtMiB(reported)}; full-process accounting estimate is ${fmtMiB(accounted)}.`;
+}
+
 // The VRAM bar: system (everything not managed here), then every workload that really holds GPU memory,
 // then free. The parts are clamped so they can never add up to more than the card, even when readings disagree.
 export function vramSegments(status) {
@@ -22,13 +29,97 @@ export function vramSegments(status) {
   remaining -= system;
   if (system > 0) push('system', 'System', system);
   for (const w of status.workloads || []) {
-    const held = Math.min(Math.max(0, w.actual?.gpuMiB || 0), remaining);
+    const accounted = finite(w.actual?.accountedGpuMiB) ? w.actual.accountedGpuMiB : (w.actual?.gpuMiB || 0);
+    const held = Math.min(Math.max(0, accounted), remaining);
     if (held <= 0) continue;
     remaining -= held;
     push('workload', w.name, held, w.id);
   }
   push('free', 'Free', remaining);
   return segments;
+}
+
+export function durationText(ms) {
+  if (!finite(ms) || ms < 0) return '—';
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min ${s % 60} s`;
+  return `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+const about = (ms) => {
+  const m = Math.round(ms / 60_000);
+  if (m < 1) return 'less than a minute';
+  return m < 60 ? `about ${m} min` : `about ${Math.floor(m / 60)} h ${m % 60} min`;
+};
+
+// The bar under the running job. pct is null when the job has not given a real count: the bar then
+// only moves to show that it is working. It never shows an invented percentage.
+export function progressView(lease) {
+  if (!lease || lease.state !== 'active') return null;
+  const p = lease.progress || {};
+  const counted = finite(p.done) && finite(p.total) && p.total > 0;
+  const text = [counted ? `${p.stage}: ${p.done} of ${p.total} done` : p.stage || 'Working'];
+  if (p.batch) text.push(`item ${p.batch.at} of ${p.batch.of}`);
+  if (finite(p.remainingMs)) text.push(`${about(p.remainingMs)} left`);
+  let warning = '';
+  if (p.trouble?.kind === 'silent') warning = `This job stopped checking in ${durationText(p.trouble.ms)} ago. It may have crashed.`;
+  if (p.trouble?.kind === 'stuck') warning = `No progress for ${durationText(p.trouble.ms)}, much longer than usual. It may be stuck.`;
+  return { pct: counted ? Math.round((p.done / p.total) * 100) : null, text: text.join(' · '), warning };
+}
+
+// What the "Running and waiting" section shows. Stopping is offered only for a job that said it can
+// stop cleanly; everything else gets the reason instead of a button that would not work.
+export function queueView(status) {
+  const nameOf = (id) => (status?.workloads || []).find((w) => w.id === id)?.name || id;
+  const l = status?.lease || null;
+  const now = status?.now;
+  let running = null;
+  if (l) {
+    const starting = l.state !== 'active';
+    const stopping = Boolean(l.yieldRequestedAt);
+    running = {
+      id: l.id,
+      name: nameOf(l.jobId),
+      holder: l.holder,
+      canStop: !starting && !stopping && Boolean(l.canYield),
+      progress: progressView(l),
+      detail: stopping ? `Stopping cleanly, asked ${durationText(now - l.yieldRequestedAt)} ago. It finishes its current step first.`
+        : starting ? 'Getting the GPU ready.'
+          : `Running for ${durationText(now - (l.activeAt ?? l.requestedAt))}.${l.canYield ? '' : ' This job can only finish on its own.'}`,
+    };
+  }
+  const waiting = (status?.queue || []).filter((e) => !e.expired).map((e, i) => ({
+    id: e.id,
+    queuedAt: e.queuedAt,
+    place: i + 1,
+    name: nameOf(e.jobId),
+    holder: e.holder,
+    detail: `Waiting ${durationText(e.totalWaitedMs ?? e.waitedMs)}.${e.pinned ? ' You chose this to run next.' : ''}${i === 0 && finite(l?.progress?.remainingMs) ? ` Starts in ${about(l.progress.remainingMs)}.` : ''}`,
+    canRunNext: !(i === 0 && e.pinned), // first in line can still be overtaken by a higher-priority job
+    canSwitch: Boolean(running?.canStop),
+    canCancel: true,
+  }));
+  // Background jobs between two tries: still waiting for their turn, just not standing in line this second.
+  for (const e of status?.resting || []) {
+    waiting.push({
+      id: `resting:${e.jobId}|${e.holder}`,
+      jobId: e.jobId,
+      place: '·',
+      name: nameOf(e.jobId),
+      holder: e.holder,
+      detail: `Waiting ${durationText(e.waitedMs)}. Doing other work for now, it gets back in line by itself.${e.pinned ? ' You chose this to run next.' : ''}`,
+      resting: true,
+      canRunNext: !e.pinned,
+      canSwitch: false,
+      canCancel: false,
+    });
+  }
+  const q = status?.quarantine;
+  const loading = (status?.gpuLoads || []).length > 0;
+  const hold = q && !loading && !l ? `GPU jobs are on hold: ${q.model} failed to load and might still be using memory.` : null;
+  return { running, waiting, hold };
 }
 
 export function placementBadge(w) {

@@ -59,6 +59,20 @@ test('partial not allowed -> cpu', () => {
   assert.equal(byId(r).lfm3.mode, 'cpu');
 });
 
+test('GPU-only jobs are reported blocked, not as running on CPU, when they do not fit', () => {
+  const job = { id: 'immichvision', kind: 'job', fullGpuMiB: 3700, allowPartial: false, active: true, cpuCapable: false, cpuMiB: 0 };
+  const p = byId(planWorkloads({ workloads: [job], gpuTotalMiB: 4096, reservedMiB: 500 })).immichvision;
+  assert.equal(p.mode, 'blocked');
+  assert.match(p.reason, /CPU fallback is not enabled/i);
+});
+
+test('CPU-capable jobs may use CPU placement when GPU memory is insufficient', () => {
+  const job = { id: 'sd15', kind: 'job', fullGpuMiB: 1800, allowPartial: false, active: true, cpuCapable: true, cpuMiB: 4096 };
+  const p = byId(planWorkloads({ workloads: [job], gpuTotalMiB: 4096, reservedMiB: 3000 })).sd15;
+  assert.equal(p.mode, 'cpu');
+  assert.match(p.reason, /running on the CPU/i);
+});
+
 test('partial layer count is never 0 and never full', () => {
   const tiny = { ...lfm3, minUsefulGpuMiB: 1 };
   const low = byId(planWorkloads({ workloads: [tiny], gpuTotalMiB: 4096, reservedMiB: 4096 - 5 })).lfm3;
@@ -89,7 +103,7 @@ test('order matters: swapping priority swaps who gets the GPU', () => {
   assert.equal(a.musetalk.mode, 'gpu');
   assert.equal(a.lfm3.mode, 'cpu');
   assert.equal(b.lfm3.mode, 'gpu');
-  assert.equal(b.musetalk.mode, 'cpu'); // non-partial job with 1396 left
+  assert.equal(b.musetalk.mode, 'blocked'); // non-partial GPU-only job with 1396 left
 });
 
 test('upgrading the GPU lets lower workloads move up', () => {

@@ -11,12 +11,15 @@ const INSTANCES = ['gpu', 'cpu'];
 
 export const variantTag = (base, gpuLayers) => `${base}-g${gpuLayers}`;
 
-export function defaultHttp({ method, url, body, timeoutMs = 30_000 }) {
+export function defaultHttp({ method, url, body, timeoutMs = 30_000, signal } = {}) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
     const headers = payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {};
-    const req = http.request({ host: u.hostname, port: u.port, path: u.pathname + u.search, method, headers, agent: false }, (res) => {
+    // `signal` lets the caller abort an in-flight request (for example when the manager is shutting
+    // down). Aborting the client does not prove the server stopped loading; see the manager's
+    // quarantine, which verifies /api/ps before the GPU is trusted again.
+    const req = http.request({ host: u.hostname, port: u.port, path: u.pathname + u.search, method, headers, agent: false, signal }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
@@ -47,9 +50,9 @@ export function createOllamaAdapter({ urls, http: client = defaultHttp, loadTime
   const base = {};
   for (const name of INSTANCES) base[name] = checkUrl(name, urls?.[name]);
 
-  async function call(instance, method, path, body, timeoutMs = requestTimeoutMs) {
+  async function call(instance, method, path, body, timeoutMs = requestTimeoutMs, signal) {
     if (!base[instance]) throw new Error(`unknown ollama instance: ${instance}`);
-    const res = await client({ method, url: `${base[instance]}${path}`, body, timeoutMs });
+    const res = await client({ method, url: `${base[instance]}${path}`, body, timeoutMs, signal });
     if (res.status < 200 || res.status >= 300) {
       const detail = res.json?.error || res.text || '';
       throw new Error(`ollama ${instance} ${method} ${path}: HTTP ${res.status}: ${String(detail).slice(0, 300)}`);
@@ -96,23 +99,25 @@ export function createOllamaAdapter({ urls, http: client = defaultHttp, loadTime
     },
 
     // Partial-offload variant: same weights (shared store), num_ctx copied from the base, num_gpu pinned.
-    async ensureVariant({ base: baseTag, gpuLayers }) {
+    async ensureVariant({ base: baseTag, gpuLayers }, { signal, timeoutMs = loadTimeoutMs } = {}) {
       const tag = variantTag(baseTag, gpuLayers);
       if ((await adapter.tags('cpu')).includes(tag)) return { tag, created: false };
       const numCtx = await adapter.numCtx(baseTag);
       const parameters = { ...(numCtx ? { num_ctx: numCtx } : {}), num_gpu: gpuLayers };
       // `model` is the current field, `name` the legacy one; unknown fields are ignored by Ollama.
-      await call('cpu', 'POST', '/api/create', { model: tag, name: tag, from: baseTag, parameters, stream: false }, loadTimeoutMs);
+      await call('cpu', 'POST', '/api/create', { model: tag, name: tag, from: baseTag, parameters, stream: false }, timeoutMs, signal);
       return { tag, created: true };
     },
 
     // Load and pin (keep_alive -1) a model on one instance. An empty prompt loads without generating.
-    async load(instance, model) {
-      await call(instance, 'POST', '/api/generate', { model, prompt: '', keep_alive: -1, stream: false }, loadTimeoutMs);
+    // `signal` aborts the waiting client; it does not guarantee the server stopped loading, so the
+    // caller must verify /api/ps before trusting the GPU (the manager does this and quarantines).
+    async load(instance, model, { signal, timeoutMs = loadTimeoutMs } = {}) {
+      await call(instance, 'POST', '/api/generate', { model, prompt: '', keep_alive: -1, stream: false }, timeoutMs, signal);
     },
 
-    async unload(instance, model) {
-      await call(instance, 'POST', '/api/generate', { model, keep_alive: 0 }, requestTimeoutMs);
+    async unload(instance, model, { signal, timeoutMs = requestTimeoutMs } = {}) {
+      await call(instance, 'POST', '/api/generate', { model, keep_alive: 0 }, timeoutMs, signal);
     },
   };
   return adapter;

@@ -25,6 +25,14 @@
       <ul id="vram-legend" class="legend"></ul>
     </section>
 
+    <section aria-labelledby="now-h">
+      <h2 id="now-h">Running and waiting</h2>
+      <div id="running" class="running"></div>
+      <ol id="queue" class="queue"></ol>
+      <p id="queue-empty" class="hint" hidden>Nothing is waiting.</p>
+      <p id="queue-msg" class="msg" role="status"></p>
+    </section>
+
     <section aria-labelledby="prio-h">
       <h2 id="prio-h">Priority</h2>
       <p class="hint">Highest first. Each model takes the GPU memory it needs; the next gets what is left, and anything with nothing left runs on the CPU. Models stay online either way.</p>

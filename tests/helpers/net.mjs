@@ -44,10 +44,7 @@ export const echoHandler = (tag) => (req, res, record) => {
 
 // Reserve a port that nothing listens on (connection refused).
 export async function deadUrl() {
-  const server = http.createServer();
-  const port = await listen(server);
-  await close(server);
-  return `http://127.0.0.1:${port}`;
+  return 'http://127.0.0.1:1'; // privileged and unused: unlike a just-closed port, no parallel test can take it
 }
 
 export function request(port, { method = 'GET', path = '/', headers = {}, body } = {}) {

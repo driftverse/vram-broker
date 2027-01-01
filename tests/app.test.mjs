@@ -6,12 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startApp } from '../src/app.mjs';
 import { createWorld, LFM3 } from './helpers/world.mjs';
-import { request, postJson, until } from './helpers/net.mjs';
+import { request, postJson, until, openStream, sleep } from './helpers/net.mjs';
 import { goodConfig } from './helpers/jwt-fixture.mjs';
 
 async function boot(worldOpts) {
   const world = await createWorld(worldOpts).start();
-  const stateDir = await mkdtemp(join(tmpdir(), 'hermes-app-'));
+  const stateDir = await mkdtemp(join(tmpdir(), 'vram-broker-app-'));
   const config = { ...goodConfig(), stateDir, routerPort: 0, localPort: 0, gpuBackend: world.servers.gpu.url, cpuBackend: world.servers.cpu.url, reconcileMs: 60_000 };
   const app = await startApp({ config, runner: world.runner, publicDir: join(import.meta.dirname, '..', 'public'), logger: { error() {}, info() {} } });
   const api = (path, o = {}) => request(app.managerPort, { path, headers: { host: `127.0.0.1:${app.managerPort}`, ...(o.headers || {}) }, ...o });
@@ -32,7 +32,7 @@ test('startApp: LFM3 ends up on the GPU, the router and manager listen on loopba
 
 test('requests through the router follow the plan: GPU while planned, CPU after a lease takes the GPU', async () => {
   const h = await boot();
-  await until(async () => (await h.api('/api/status')).json.workloads.find((w) => w.id === 'lfm3').actual.mode === 'gpu', { timeoutMs: 8000, stepMs: 50 });
+  await until(async () => { const s = (await h.api('/api/status')).json; return s.workloads.find((w) => w.id === 'lfm3').routed === 'gpu' && !s.quarantine; }, { timeoutMs: 8000, stepMs: 50 });
   h.world.log.length = 0;
   const r1 = await postJson(h.app.routerPort, '/api/generate', { model: LFM3, prompt: 'hi', stream: false });
   assert.equal(r1.status, 200);
@@ -47,6 +47,21 @@ test('requests through the router follow the plan: GPU while planned, CPU after 
   assert.ok(h.world.log.some((l) => l.role === 'cpu' && l.body.prompt === 'during render'), 'served by the CPU instance while MuseTalk holds the GPU');
   assert.ok(!h.world.log.some((l) => l.role === 'gpu' && l.body.prompt === 'during render'));
   await h.stop();
+});
+
+test('CPU failure during an active lease never fails over to GPU', async () => {
+  const h = await boot();
+  try {
+    await h.app.manager.idle();
+    const lease = await h.app.manager.acquireLease({ jobId:'musetalk', timeoutSec:20 });
+    assert.equal(lease.ok, true);
+    await h.world.servers.cpu.stop();
+    h.world.servers.cpu.stop = async () => {};
+    h.world.log.length = 0;
+    const response = await postJson(h.app.routerPort, '/api/generate', { model:LFM3, prompt:'no-gpu', stream:false });
+    assert.equal(response.status, 502);
+    assert.equal(h.world.log.some(x => x.role === 'gpu' && x.body?.prompt === 'no-gpu'), false);
+  } finally { await h.stop(); }
 });
 
 test('reordering through the API puts LFM3 first and persists the order across a restart', async () => {
@@ -71,6 +86,26 @@ test('the router keeps answering from the CPU when the manager has no plan yet /
   await h.app.stop();
   await h.world.stop();
   await rm(h.stateDir, { recursive: true, force: true });
+});
+
+test('application shutdown preserves an active fake Ollama GPU stream', async () => {
+  const h = await boot();
+  let release;
+  try {
+    await h.app.manager.idle();
+    h.world.servers.gpu.streamGate = new Promise(resolve => { release = resolve; });
+    const stream = openStream(h.app.routerPort, { path: '/api/generate', body: { model: LFM3, prompt: 'shutdown-boundary', stream: true } });
+    assert.match(await stream.nextChunk(), /first/);
+    let done = false;
+    const stopping = h.app.stop().then(() => { done = true; });
+    await sleep(100);
+    assert.equal(done, false);
+    release();
+    await stream.finished();
+    assert.equal(stream.error, null);
+    assert.match(stream.chunks.join(''), /last/);
+    await stopping;
+  } finally { release?.(); await h.world.stop(); await rm(h.stateDir, { recursive: true, force: true }); }
 });
 
 test('stop() closes both listeners', async () => {

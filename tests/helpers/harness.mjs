@@ -44,6 +44,8 @@ export function createFakeRouter(journal) {
   const plans = new Map();
   const router = {
     plans,
+    gpuAdmission: true,
+    setGpuAdmission(value) { router.gpuAdmission = value; },
     inflight: { gpu: 0, cpu: 0 },
     drainImpl: async () => {},
     setPlan(model, p) { plans.set(key(model), { route: p.route, variantTag: p.variantTag }); journal.push({ op: 'route', model, route: p.route, variantTag: p.variantTag }); },
@@ -78,9 +80,9 @@ function journaled(adapter, journal) {
   });
 }
 
-export async function harness({ world: worldOpts, mutate, start = false } = {}) {
+export async function harness({ world: worldOpts, mutate, start = false, cpuMemory = null } = {}) {
   const world = await createWorld(worldOpts).start();
-  const dir = await mkdtemp(join(tmpdir(), 'hermes-mgr-'));
+  const dir = await mkdtemp(join(tmpdir(), 'vram-broker-mgr-'));
   const clock = createFakeClock();
   const journal = [];
   const router = createFakeRouter(journal);
@@ -92,7 +94,7 @@ export async function harness({ world: worldOpts, mutate, start = false } = {}) 
     mutate(s);
     await store.save(s);
   }
-  const manager = createManager({ store, router, ollama, probe, clock });
+  const manager = createManager({ store, router, ollama, probe, cpuMemory, clock });
   const h = {
     world, clock, journal, router, ollama, probe, store, manager, dir,
     ops: (...names) => journal.filter((j) => names.includes(j.op)),

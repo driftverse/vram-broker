@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  fmtMiB, vramSegments, placementBadge, rowNote, moveInOrder, eventView, ageText,
+  fmtMiB, vramSegments, gpuAccountingNote, placementBadge, rowNote, moveInOrder, eventView, ageText,
   parseSettingsForm, parseWorkloadForm, parseAddForm, summaryLine,
 } from '../public/lib.js';
 
@@ -42,6 +42,22 @@ test('vramSegments: system, each workload that holds memory, then free; they add
   assert.equal(segs[2].mib, 4096 - 1500 - 1180);
   assert.equal(segs.reduce((s, x) => s + x.mib, 0), 4096);
   assert.ok(Math.abs(segs.reduce((s, x) => s + x.pct, 0) - 100) < 0.01);
+});
+
+test('vramSegments uses the manager-accounted full-process estimate when it differs from Ollama size_vram', () => {
+  const s = status({
+    vram: { ok: true, totalMiB: 4096, usedMiB: 2714, freeMiB: 1382, externalMiB: 264, managedMiB: 2450, reservedMiB: 256, budgetMiB: 3832, plannedFreeMiB: 1382 },
+    workloads: [job(), wl({ actual: { mode: 'gpu', gpuMiB: 1208, accountedGpuMiB: 2450 } })],
+  });
+  const segs = vramSegments(s);
+  assert.deepEqual(segs.map((x) => [x.kind, x.mib]), [['system', 264], ['workload', 2450], ['free', 1382]]);
+});
+
+test('gpuAccountingNote distinguishes Ollama-reported VRAM from the manager full-process estimate', () => {
+  assert.equal(gpuAccountingNote(wl({ actual: { mode: 'gpu', gpuMiB: 1208, accountedGpuMiB: 2450 } })),
+    'Ollama reports 1,208 MiB; full-process accounting estimate is 2,450 MiB.');
+  assert.equal(gpuAccountingNote(wl({ actual: { mode: 'gpu', gpuMiB: 1208, accountedGpuMiB: 1208 } })), null);
+  assert.equal(gpuAccountingNote(wl({ actual: { mode: 'idle', gpuMiB: 0 } })), null);
 });
 
 test('vramSegments: a running job and a split model both show; workloads with 0 MiB are omitted', () => {
